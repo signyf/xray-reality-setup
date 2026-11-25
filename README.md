@@ -2,7 +2,8 @@
 
 只装一个东西：Xray 核心的 VLESS+TCP+REALITY+Vision 入站。独立 systemd 服务 `xray-reality`、独立目录 `/usr/local/etc/xray-reality`，不修改机器上已有的 sing-box / 其他 Xray 安装和它们的配置。
 
-> 版本：v1.6.1（修一个重跑坑：旧版用 `systemctl enable --now`，对**已在运行**的服务不重启——重跑后新配置只落在磁盘上、进程还跑旧配置（实测症状：Hy2 配置已写入、服务显示 active、但 UDP 根本没监听、客户端全是 -1）。v1.6.1 起重跑显式 restart，并加了 Hy2 UDP 监听自检）
+> 版本：v1.7.0（新增订阅托管：self/both 模式下回落站可托管订阅文件，`xr` 菜单第 10 项生成/查看/重置，另有 `--sub-url` 与 `XRAY_SUB=on`，详见下文专节）
+> v1.6.1：修一个重跑坑：旧版用 `systemctl enable --now`，对**已在运行**的服务不重启——重跑后新配置只落在磁盘上、进程还跑旧配置（实测症状：Hy2 配置已写入、服务显示 active、但 UDP 根本没监听、客户端全是 -1）。v1.6.1 起重跑显式 restart，并加了 Hy2 UDP 监听自检。
 > v1.6：新增可选 Hysteria2 入站 `XRAY_HY2=on`：与 VLESS 同一个 Xray 进程、官方 finalmask 方案，详见下文专节；`xr` 菜单第 8 项可开关。
 > v1.5：Xray 核心可自助升级：`xr` 菜单第 6 项或 `XRAY_VERSION=latest` 直接查 GitHub 最新版并升级，官方哈希照常校验；装过的核心版本记入 state，重跑永不静默降级。另修复 v1.4 的 state 读回 bug——回落站选择此前实际记不住，v1.5 起真正生效。
 > v1.4 起：可选 nginx 回落站（`XRAY_FALLBACK=nginx`）+ 快捷命令 `xr` 管理菜单。
@@ -47,8 +48,8 @@ sudo XRAY_DEST_MODE=both XRAY_DOMAIN=node.example.com bash xray-setup.sh
 ### 方式二：用离线 zip 包
 
 ```bash
-unzip Xray_Setup_v1.6.1.zip
-cd Xray_Setup_v1.6.1
+unzip Xray_Setup_v1.7.0.zip
+cd Xray_Setup_v1.7.0
 sudo bash xray-setup.sh
 ```
 
@@ -97,6 +98,24 @@ sudo XRAY_HY2=on bash xray-setup.sh        # 任意 dest 模式都可叠加
 - **手写 Xray JSON 配置的注意**：26.x 起 `allowInsecure` 已被删除（写了直接报错），证书钉扎改用 `pinnedPeerCertSha256`（单个 hex 字符串，逗号可分隔多个）；旧字段 `pinnedPeerCertificateChainSha256` 会被静默忽略——验证会掉回系统 CA 然后失败。分享链接不受影响，客户端自己会翻译。
 - 另一个 26.x 行为：freedom 出站对 vless/hysteria 等入站**默认拦截内网目标**（防 SSRF），所以经节点访问局域网/内网地址会被黑洞——这是官方默认，不是配置错误。
 
+## 订阅托管（可选，v1.7 起，self/both 模式）
+
+v2ray-agent 式订阅：回落站的 webroot 下按随机 token 路径托管两个生成文件，客户端填 URL 订阅，不用再手动导入链接或配置文件：
+
+- `https://<域名>[:端口]/<token>/clash.yaml` — 完整 Mihomo 配置（节点 + 基础策略组/规则），给 OpenClash / Clash Verge；
+- `https://<域名>[:端口]/<token>/v2ray.txt` — 全部节点链接的 base64，给 v2rayN / v2rayNG。
+
+```bash
+xr          # 菜单第 10 项：生成/刷新、重置 token、关闭
+sudo bash xray-setup.sh --sub-url   # 只打印当前订阅 URL
+sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
+```
+
+- 内容含本机全部节点：VLESS（按模式一到两个）、Hy2（开启时）、以及同机独立 AnyTLS 包（探测到其配置时自动并入，密码/端口读其 config.json，地址用本机域名）。
+- token 首次生成后存 state（`SUB_TOKEN`），重跑不换、URL 不变；脚本重跑结束时自动刷新文件内容（开关 Hy2、改端口后订阅端拉到的就是新节点）。重置 token 后旧 URL 立即失效（旧目录删除）。
+- clash.yaml 里 VLESS 节点带 `support-x25519mlkem768: true`（新版核心 REALITY 必需，缺了 Mihomo 连不上）；Hy2 用自签/自备证书时带 `skip-cert-verify: true`（域名证书时正常校验）。
+- 订阅 URL 等于全部节点凭据，只存放在 state.env（0600）与你自己的客户端里，不要外发；不需要时菜单里关掉即可。external 模式没有本机回落站，不提供订阅托管。
+
 ## 与 v2ray-agent 的区别（为什么另写一个）
 
 - Xray 版本写死 26.10.31，下载后先用官方 .dgst 校验 SHA2-256 再安装，不追滚动 master；脚本本身版本固定、可全文审计。
@@ -122,6 +141,7 @@ sudo XRAY_HY2=on bash xray-setup.sh        # 任意 dest 模式都可叠加
 | `XRAY_HY2_PORT` | `8443` | Hy2 的 UDP 监听端口 |
 | `XRAY_HY2_SNI` | `www.bing.com` | 自签 Hy2 证书的 SNI（用域名证书时忽略） |
 | `XRAY_HY2_CERT`/`XRAY_HY2_KEY` | — | Hy2 显式证书路径（须成对给出） |
+| `XRAY_SUB` | 关 | `on` = 本次运行开启订阅托管（self/both；token 首次生成后记入 state，之后用 xr 菜单第 10 项管理） |
 
 示例：换端口 + 放行 Karing：
 
@@ -133,6 +153,7 @@ sudo XRAY_PORT=8443 XRAY_MIN_CLIENT_VER=1.0.0 bash xray-setup.sh
 
 ```bash
 sudo bash xray-setup.sh --print-link  # 查看链接
+sudo bash xray-setup.sh --sub-url     # 查看订阅 URL（开启订阅托管后）
 systemctl status xray-reality         # 状态
 journalctl -u xray-reality -n 50      # 日志
 sudo bash xray-setup.sh --uninstall   # 卸载（只删本包的服务/配置/二进制）
@@ -156,3 +177,4 @@ sudo bash xray-setup.sh --uninstall   # 卸载（只删本包的服务/配置/�
 - v1.5 复验：默认钉版真实下载+哈希校验通过；`XRAY_VERSION=latest` 实查 GitHub API 解析出最新版（当时为 26.10.31）并完成安装；state 读回双向验证——把 CORE_VERSION 人为改成 99.0.0 后重跑，脚本确实按 99.0.0 去下载（证明读回生效、不会降级回钉版），回落站 FALLBACK=nginx 读回同样验证通过。此读回在 v1.4 因 subshell 写法失效（选择记不住、靠每次带参数掩盖），v1.5 修复并在此留档。
 - v1.4 复验：nginx 模式 dry-run（self/both）产物正确（独立实例 unit、nginx 1.24 走 `listen ... ssl http2` 分支、state 记录 FALLBACK=nginx）；生成的 nginx 实例实起验证：HTTP/2 与 HTTP/1.1 均 200、60 并发+垃圾连接混入 60/60；`xr` 菜单实测渲染与状态/链接/切换项正常。联调中发现并修复一个真 bug：安装器 umask 077 使 webroot 目录 700、文件 600，nginx 的 nobody worker 读不到会 404——nginx 分支现显式放开目录穿越与 webroot 读权限（state/私钥仍 600）。REALITY 全链路在沙箱只验到“服务端认证通过并发出 egress 拨号”一步：沙箱出口网关会 reset 直连（python 回落站 A/B 同样如此），完整取数未在沙箱复现，以实机为准。
 - v1.6 复验（Hy2）：字段口径以 v26.10.31 官方源码为准（`infra/conf/hysteria.go`、`transport_security.go`）。助手 VM 出站 UDP 被系统级禁止（sendto: operation not permitted），回环 E2E 改在用户 Mac 上用官方 macOS 版 26.10.31（.dgst 哈希已验）实测四象限：正确 auth+obfs+pin → 经隧道取回公网页面；错 obfs / 错 auth / 错 pin → 全部被拒。过程中两个坑已写进上文专节：`--noproxy '*'` 会让 curl 绕过显式 socks 代理（假阳性教训）；26.x freedom 默认拦截内网目标（测试目标须用公网地址）。脚本侧 dry-run 全过：external+Hy2（自签+pin 链接）、external+Hy2+域名、self+Hy2、both+Hy2、关 Hy2（密码保留）、重跑复用、菜单渲染与第 8 项开关行、核心版本门（26.3.13 被拒）、证书成对校验；生成配置均过真二进制 `xray run -test`。Hy2 生成的入站 JSON 与 Mac 实测通过的配置逐字段一致。
+- v1.7 复验（订阅托管）：用脚本函数段 + 伪造 state（self 模式、Hy2 开、域名证书）拼测试台驱动真实 `xr` 菜单第 10 项，全生命周期通过：生成（token 落 state、文件 644/目录 755）→ 重置（旧 token 目录删除、新 URL 生效）→ 关闭（目录删除、state 清空）→ 再生成。产物核对：v2ray.txt 解码得 VLESS/Hy2/AnyTLS 三条链接（AnyTLS 密码与端口正确读自伪造的 sing-box 配置）；clash.yaml 过官方 Mihomo v1.19.34 `mihomo -t` 自检；`--sub-url` 输出与 state 中 token 一致。（回落站对外可达性此前已在 US1 实机验证，本版未重复实机验证。）

@@ -55,12 +55,23 @@
 #     >= 26.3.27. NOTE for Xray 26.x raw-JSON configs: allowInsecure was
 #     REMOVED — pinning is now "pinnedPeerCertSha256" (a hex string);
 #     share links are unaffected (clients translate pinSHA256 for you).
+#   - Optional subscription hosting (v1.7, self/both modes): the local
+#     fallback site also serves two generated files under a random token
+#     path in its webroot — clash.yaml (a full Mihomo config) and
+#     v2ray.txt (base64 share links) — so OpenClash / Clash Verge /
+#     v2rayN can subscribe by URL, v2ray-agent style. Manage it from
+#     xr menu item 10, or enable it non-interactively with XRAY_SUB=on.
+#     The token is generated once and kept in state (SUB_TOKEN); the
+#     files are refreshed at the end of every install/re-run while a
+#     token exists. A standalone AnyTLS install found on the same
+#     machine is folded into both files automatically.
 #
 # Usage:
 #   sudo bash xray-setup.sh                      # external dest mode
 #   sudo XRAY_DEST_MODE=self XRAY_DOMAIN=node.example.com bash xray-setup.sh
 #   sudo XRAY_DEST_MODE=both XRAY_DOMAIN=node.example.com bash xray-setup.sh
 #   sudo bash xray-setup.sh --print-link         # re-print client link only
+#   sudo bash xray-setup.sh --sub-url            # print subscription URLs
 #   sudo bash xray-setup.sh --uninstall          # remove this package only
 #
 # Env knobs:
@@ -95,6 +106,9 @@
 #                      www.bing.com); ignored when a domain cert is used
 #   XRAY_HY2_CERT/KEY  explicit Hy2 cert paths (default: domain cert if
 #                      any, else a generated self-signed cert)
+#   XRAY_SUB           on = enable subscription hosting on this run
+#                      (self/both modes; generates the token once, then
+#                      state keeps it — manage later via xr menu item 10)
 
 set -u
 
@@ -116,6 +130,7 @@ XRAY_HY2_PORT="${XRAY_HY2_PORT:-}"
 XRAY_HY2_SNI="${XRAY_HY2_SNI:-}"
 XRAY_HY2_CERT="${XRAY_HY2_CERT:-}"
 XRAY_HY2_KEY="${XRAY_HY2_KEY:-}"
+XRAY_SUB="${XRAY_SUB:-}"
 FALLBACK_PORT=10443
 
 # Testing hooks (not needed on a real VPS):
@@ -170,6 +185,7 @@ HY2_OBFS=${HY2_OBFS:-}
 HY2_SNI=${HY2_SNI:-}
 HY2_CERT_MODE=${HY2_CERT_MODE:-}
 HY2_PIN=${HY2_PIN:-}
+SUB_TOKEN=${SUB_TOKEN:-}
 EOF
   chmod 600 "$STATE"
 }
@@ -724,6 +740,165 @@ EOF
   say "Saved to ${CONF_DIR}/client-info.txt (0600)."
 }
 
+# ---------------------------------------------------------- subscription ----
+# Subscription hosting (v1.7, self/both modes): the local fallback site
+# serves two generated files under a random token path in its webroot —
+#   https://<domain>[:port]/<token>/clash.yaml   full Mihomo config
+#   https://<domain>[:port]/<token>/v2ray.txt    base64 share links
+# so OpenClash / Clash Verge / v2rayN can subscribe by URL, v2ray-agent
+# style. The token is generated once and kept in state (SUB_TOKEN); the
+# files are refreshed at the end of every install/re-run while a token
+# exists, and from xr menu item 10. A subscription URL carries the full
+# node credentials — treat it exactly like the client links. External
+# mode has no local fallback site, so there is nothing to serve from.
+# Callers set the *_SAVED vars first (prep_print_vars, or the install
+# flow's own assignments) — same contract as print_link.
+
+sub_base_url() { # URL prefix the fallback site is reachable at ("" if none)
+  local h="" p=""
+  case "$MODE_SAVED" in
+    self) h="$SNI_SAVED"; p="$PORT_SAVED" ;;
+    both) h="$SELF_SNI_SAVED"; p="$SELF_PORT_SAVED" ;;
+    *) printf ''; return 0 ;;
+  esac
+  [ -n "$h" ] && [ -n "$p" ] || { printf ''; return 0; }
+  if [ "$p" = "443" ]; then printf 'https://%s' "$h"; else printf 'https://%s:%s' "$h" "$p"; fi
+}
+
+ANYTLS_PW=""; ANYTLS_PORT=""; ANYTLS_HOST=""
+anytls_probe() { # when a standalone AnyTLS install (the sing-box package)
+  # exists on this machine, fill ANYTLS_* from its config and return 0.
+  # Host = this install's own domain (fleet machines share one domain).
+  ANYTLS_PW=""; ANYTLS_PORT=""; ANYTLS_HOST=""
+  local cfg="${PREFIX}/usr/local/etc/anytls/config.json" pw port host=""
+  [ -f "$cfg" ] || return 1
+  case "$MODE_SAVED" in
+    self) host="$SNI_SAVED" ;;
+    both) host="$SELF_SNI_SAVED" ;;
+    *) return 1 ;;
+  esac
+  [ -n "$host" ] || return 1
+  pw="$(grep -o '"password"[[:space:]]*:[[:space:]]*"[^"]*"' "$cfg" 2>/dev/null | head -n 1 | sed 's/^.*"password"[[:space:]]*:[[:space:]]*"//; s/"$//')"
+  port="$(grep -o '"listen_port"[[:space:]]*:[[:space:]]*[0-9][0-9]*' "$cfg" 2>/dev/null | head -n 1 | grep -o '[0-9][0-9]*$')"
+  [ -n "$pw" ] && [ -n "$port" ] || return 1
+  ANYTLS_PW="$pw"; ANYTLS_PORT="$port"; ANYTLS_HOST="$host"
+}
+
+all_share_links() { # every client link, one per line
+  case "$MODE_SAVED" in
+    external|self) make_link "$LINK_HOST_SAVED" "$PORT_SAVED" "$SNI_SAVED" "xray-reality" ;;
+    both)
+      make_link "$LINK_HOST_SAVED" "$PORT_SAVED" "$SNI_SAVED" "xray-reality-external"
+      make_link "$SELF_SNI_SAVED" "$SELF_PORT_SAVED" "$SELF_SNI_SAVED" "xray-reality-self" ;;
+  esac
+  if [ "${HY2:-off}" = "on" ]; then
+    local hhost="$LINK_HOST_SAVED"
+    [ "${HY2_CERT_MODE:-}" = "domain" ] && hhost="$HY2_SNI"
+    make_hy2_link "$hhost"
+  fi
+  if anytls_probe; then
+    printf 'anytls://%s@%s:%s/?sni=%s#anytls\n' "$ANYTLS_PW" "$ANYTLS_HOST" "$ANYTLS_PORT" "$ANYTLS_HOST"
+  fi
+}
+
+clash_yaml() { # a compact, complete Mihomo config carrying the same nodes
+  local names=""
+  printf '%s\n' "# Generated by xray-setup.sh (subscription) - regenerated on refresh; edits are lost."
+  printf '%s\n' "mixed-port: 7890" "allow-lan: false" "mode: rule" "log-level: info" "ipv6: false" "proxies:"
+  case "$MODE_SAVED" in
+    external|self)
+      printf '  - {name: "xray-reality", type: vless, server: %s, port: %s, uuid: %s, network: tcp, tls: true, flow: xtls-rprx-vision, servername: %s, client-fingerprint: chrome, reality-opts: {public-key: %s, short-id: %s, support-x25519mlkem768: true}}\n' "$LINK_HOST_SAVED" "$PORT_SAVED" "$UUID" "$SNI_SAVED" "$PUBLIC_KEY" "$SHORT_ID"
+      names="xray-reality" ;;
+    both)
+      printf '  - {name: "xray-reality-external", type: vless, server: %s, port: %s, uuid: %s, network: tcp, tls: true, flow: xtls-rprx-vision, servername: %s, client-fingerprint: chrome, reality-opts: {public-key: %s, short-id: %s, support-x25519mlkem768: true}}\n' "$LINK_HOST_SAVED" "$PORT_SAVED" "$UUID" "$SNI_SAVED" "$PUBLIC_KEY" "$SHORT_ID"
+      printf '  - {name: "xray-reality-self", type: vless, server: %s, port: %s, uuid: %s, network: tcp, tls: true, flow: xtls-rprx-vision, servername: %s, client-fingerprint: chrome, reality-opts: {public-key: %s, short-id: %s, support-x25519mlkem768: true}}\n' "$SELF_SNI_SAVED" "$SELF_PORT_SAVED" "$UUID" "$SELF_SNI_SAVED" "$PUBLIC_KEY" "$SHORT_ID"
+      names="xray-reality-external, xray-reality-self" ;;
+  esac
+  if [ "${HY2:-off}" = "on" ]; then
+    local hhost="$LINK_HOST_SAVED" skip=""
+    [ "${HY2_CERT_MODE:-}" = "domain" ] && hhost="$HY2_SNI"
+    [ "${HY2_CERT_MODE:-}" = "domain" ] || skip=", skip-cert-verify: true"
+    printf '  - {name: "xray-hy2", type: hysteria2, server: %s, port: %s, password: %s, obfs: salamander, obfs-password: %s, sni: %s%s}\n' "$hhost" "$HY2_PORT" "$HY2_AUTH" "$HY2_OBFS" "$HY2_SNI" "$skip"
+    names="${names}, xray-hy2"
+  fi
+  if anytls_probe; then
+    printf '  - {name: "anytls", type: anytls, server: %s, port: %s, password: %s, client-fingerprint: chrome, sni: %s, udp: true}\n' "$ANYTLS_HOST" "$ANYTLS_PORT" "$ANYTLS_PW" "$ANYTLS_HOST"
+    names="${names}, anytls"
+  fi
+  printf '%s\n' "proxy-groups:"
+  printf '  - {name: PROXY, type: select, proxies: [auto, %s, DIRECT]}\n' "$names"
+  printf '  - {name: auto, type: url-test, proxies: [%s], url: "https://www.gstatic.com/generate_204", interval: 300, tolerance: 50}\n' "$names"
+  printf '%s\n' "rules:" "  - GEOIP,CN,DIRECT" "  - MATCH,PROXY"
+}
+
+write_subscription() { # (re)write clash.yaml + v2ray.txt for SUB_TOKEN
+  [ -n "${SUB_TOKEN:-}" ] || { warn "no subscription token - nothing to write"; return 1; }
+  local base; base="$(sub_base_url)"
+  [ -n "$base" ] || { warn "subscription needs a local fallback site (self/both mode)"; return 1; }
+  local dir="${CONF_DIR}/webroot/${SUB_TOKEN}"
+  mkdir -p "$dir" || return 1
+  # The fallback serves this tree (nginx worker / python): keep it
+  # traversable and readable - the installer umask would make it 700/600.
+  chmod 755 "${CONF_DIR}/webroot" "$dir"
+  local links; links="$(all_share_links)"
+  printf '%s\n' "$links" | base64 -w 0 > "${dir}/v2ray.txt" || return 1
+  printf '\n' >> "${dir}/v2ray.txt"
+  clash_yaml > "${dir}/clash.yaml" || return 1
+  chmod 644 "${dir}/v2ray.txt" "${dir}/clash.yaml"
+  say "clash : ${base}/${SUB_TOKEN}/clash.yaml"
+  say "v2ray : ${base}/${SUB_TOKEN}/v2ray.txt"
+}
+
+persist_sub_token() { # write SUB_TOKEN into state.env in place (the full
+  # save_state needs install-time vars, so out-of-install callers edit
+  # just this one line)
+  [ -f "$STATE" ] || return 0
+  if grep -q '^SUB_TOKEN=' "$STATE" 2>/dev/null; then
+    sed -i "s/^SUB_TOKEN=.*/SUB_TOKEN=${SUB_TOKEN:-}/" "$STATE"
+  else
+    printf 'SUB_TOKEN=%s\n' "${SUB_TOKEN:-}" >> "$STATE"
+  fi
+  chmod 600 "$STATE"
+}
+
+menu_subscription() {
+  prep_print_vars
+  if [ -z "$(sub_base_url)" ]; then
+    say "subscription is served by the local fallback site - external mode has none."
+    return 0
+  fi
+  local c base
+  while true; do
+    base="$(sub_base_url)"
+    say ""
+    say "-- subscription --"
+    if [ -n "${SUB_TOKEN:-}" ]; then
+      say "status : on"
+      say "clash  : ${base}/${SUB_TOKEN}/clash.yaml"
+      say "v2ray  : ${base}/${SUB_TOKEN}/v2ray.txt"
+    else
+      say "status : off"
+    fi
+    say "  1) generate / refresh files"
+    say "  2) reset token (old URLs stop working)"
+    say "  3) turn off (delete files)"
+    say "  0) back"
+    printf 'choice: '
+    read -r c || return 0
+    case "$c" in
+      1) [ -n "${SUB_TOKEN:-}" ] || SUB_TOKEN="$(rand_hex 16)"
+         if write_subscription; then persist_sub_token; say "subscription files updated."; fi ;;
+      2) [ -n "${SUB_TOKEN:-}" ] && rm -rf "${CONF_DIR}/webroot/${SUB_TOKEN}"
+         SUB_TOKEN="$(rand_hex 16)"
+         if write_subscription; then persist_sub_token; say "token reset - re-subscribe clients with the new URLs."; fi ;;
+      3) [ -n "${SUB_TOKEN:-}" ] && rm -rf "${CONF_DIR}/webroot/${SUB_TOKEN}"
+         SUB_TOKEN=""; persist_sub_token; say "subscription off." ;;
+      0) return 0 ;;
+      *) say "invalid choice" ;;
+    esac
+  done
+}
+
 smoke_test() { # port sni
   local port="$1" sni="$2"
   command -v openssl >/dev/null 2>&1 || { warn "openssl not found, skipping smoke test"; return 0; }
@@ -823,7 +998,8 @@ show_menu() {
     say ""
     say "===== xray-reality menu ====="
     local hy2_disp="off"; [ "${HY2:-off}" = "on" ] && hy2_disp="on (udp ${HY2_PORT:-8443})"
-    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}"
+    local sub_disp="off"; [ -n "${SUB_TOKEN:-}" ] && sub_disp="on"
+    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}   sub: ${sub_disp}"
     say "  1) status"
     say "  2) show client link"
     say "  3) restart services"
@@ -837,6 +1013,7 @@ show_menu() {
     local hy2_next="on"; [ "${HY2:-off}" = "on" ] && hy2_next="off"
     say "  8) turn Hysteria2 ${hy2_next}"
     say "  9) uninstall"
+    say " 10) subscription (generate / show / reset)"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -863,6 +1040,7 @@ show_menu() {
          menu_rerun "XRAY_HY2=${hy2_next}" ;;
       9) printf 'uninstall everything? [y/N] '; read -r yn || yn=""
          case "$yn" in y|Y) do_uninstall ;; *) say "cancelled." ;; esac ;;
+      10) menu_subscription ;;
       0) return 0 ;;
       *) say "invalid choice" ;;
     esac
@@ -896,6 +1074,15 @@ case "${1:-}" in
     [ -n "${UUID:-}" ] || die "no state found at $STATE — run the installer first"
     prep_print_vars
     print_link
+    exit 0 ;;
+  --sub-url)
+    load_state
+    [ -n "${SUB_TOKEN:-}" ] || die "subscription is off - enable it via: xr -> 10"
+    prep_print_vars
+    sub_base="$(sub_base_url)"
+    [ -n "$sub_base" ] || die "subscription needs a local fallback site (self/both mode)"
+    say "${sub_base}/${SUB_TOKEN}/clash.yaml"
+    say "${sub_base}/${SUB_TOKEN}/v2ray.txt"
     exit 0 ;;
 esac
 
@@ -1143,6 +1330,18 @@ if [ -z "$PREFIX" ]; then
   esac
 fi
 print_link
+# Subscription: XRAY_SUB=on enables hosting on this run (token generated
+# once, then kept in state); while a token exists the hosted files are
+# refreshed so node changes (Hy2 toggle, port changes) reach subscribers.
+if [ "${XRAY_SUB:-}" = "on" ] && [ -z "${SUB_TOKEN:-}" ]; then
+  SUB_TOKEN="$(rand_hex 16)"
+  persist_sub_token
+fi
+if [ -n "${SUB_TOKEN:-}" ]; then
+  say ""
+  say "-- subscription (URLs carry full credentials - keep them private) --"
+  write_subscription || warn "subscription files could not be written (see above)"
+fi
 install_shortcut
 say ""
 hy2_done=""; [ "$HY2_ON" = "1" ] && hy2_done=" and UDP ${XRAY_HY2_PORT} (Hysteria2)"
