@@ -65,6 +65,21 @@
 #     files are refreshed at the end of every install/re-run while a
 #     token exists. A standalone AnyTLS install found on the same
 #     machine is folded into both files automatically.
+#   - Network tuning (v1.8, XRAY_NET_TUNE): writes
+#     /etc/sysctl.d/99-xray-net-tune.conf — rmem/wmem caps raised to
+#     32 MiB with tcp_rmem/tcp_wmem maxima aligned (the stock 208 KiB
+#     caps starve long-RTT links: at 150 ms RTT one TCP stream needs
+#     ~19 MB of window to fill 1 Gbps), BBR + fq, tcp_mtu_probing,
+#     TCP Fast Open, no slow-start-after-idle, tw_reuse.
+#     tcp_notsent_lowat is deliberately NOT touched (pinning it to the
+#     max removes backpressure and hurts bulk throughput). On by
+#     default; the choice is kept in state (NET_TUNE) and re-applied
+#     on every re-run — XRAY_NET_TUNE=off, or xr menu item 11, removes
+#     the file again. Manage later from the xr menu.
+#     The cap itself is XRAY_NET_TUNE_BUF (MiB, default 32, v1.8.1),
+#     also kept in state (NET_TUNE_BUF) — lower it on small-memory
+#     boxes; the caps are ceilings, not allocations, so 32 MiB suits
+#     anything from 200 Mbps up (BDP at 150 ms RTT is ~19 MB).
 #
 # Usage:
 #   sudo bash xray-setup.sh                      # external dest mode
@@ -109,6 +124,15 @@
 #   XRAY_SUB           on = enable subscription hosting on this run
 #                      (self/both modes; generates the token once, then
 #                      state keeps it — manage later via xr menu item 10)
+#   XRAY_NET_TUNE      on/off — kernel network tuning (BBR + fq +
+#                      32 MiB socket buffers + friends, see header).
+#                      Default: whatever state recorded, else on.
+#                      off removes the sysctl file again; live values
+#                      then stay until reboot or a manual sysctl reset.
+#   XRAY_NET_TUNE_BUF  socket buffer cap in MiB (default: whatever
+#                      state recorded, else 32; integer 4-1024). Sets
+#                      rmem_max/wmem_max and the tcp_rmem/tcp_wmem
+#                      maxima. A ceiling, not an allocation.
 
 set -u
 
@@ -131,6 +155,8 @@ XRAY_HY2_SNI="${XRAY_HY2_SNI:-}"
 XRAY_HY2_CERT="${XRAY_HY2_CERT:-}"
 XRAY_HY2_KEY="${XRAY_HY2_KEY:-}"
 XRAY_SUB="${XRAY_SUB:-}"
+XRAY_NET_TUNE="${XRAY_NET_TUNE:-}"
+XRAY_NET_TUNE_BUF="${XRAY_NET_TUNE_BUF:-}"
 FALLBACK_PORT=10443
 
 # Testing hooks (not needed on a real VPS):
@@ -186,6 +212,8 @@ HY2_SNI=${HY2_SNI:-}
 HY2_CERT_MODE=${HY2_CERT_MODE:-}
 HY2_PIN=${HY2_PIN:-}
 SUB_TOKEN=${SUB_TOKEN:-}
+NET_TUNE=${NET_TUNE:-off}
+NET_TUNE_BUF=${NET_TUNE_BUF:-32}
 EOF
   chmod 600 "$STATE"
 }
@@ -740,6 +768,74 @@ EOF
   say "Saved to ${CONF_DIR}/client-info.txt (0600)."
 }
 
+# ------------------------------------------------------------ net tune -----
+# Kernel network tuning (v1.8): BBR + fq and socket buffers sized for
+# long-RTT links. The stock rmem_max/wmem_max of 212992 (208 KiB) cap a
+# single TCP stream at ~11 Mbps on a 150 ms path; the BDP for 1 Gbps at
+# 150 ms is ~19 MB, so the caps go to 32 MiB and the tcp_rmem/tcp_wmem
+# maxima are aligned with them (auto-tuning otherwise stops at the old
+# ceiling). tcp_notsent_lowat is deliberately left at the kernel
+# default. The file is named 99- so it loads last inside sysctl.d;
+# /etc/sysctl.conf is applied after sysctl.d by systemd-sysctl, so
+# conflicting lines there are reported instead of silently overridden.
+TUNE_FILE="${PREFIX}/etc/sysctl.d/99-xray-net-tune.conf"
+TUNE_MODLOAD="${PREFIX}/etc/modules-load.d/tcp_bbr.conf"
+
+write_net_tune() {
+  mkdir -p "$(dirname "$TUNE_FILE")"
+  cat > "$TUNE_FILE" <<EOF
+# Managed by xray-setup.sh (network tuning) - regenerate via the installer
+# or xr menu item 11; manual edits are overwritten on re-runs.
+net.core.rmem_max = ${TUNE_BUF_BYTES}
+net.core.wmem_max = ${TUNE_BUF_BYTES}
+net.ipv4.tcp_rmem = 4096 87380 ${TUNE_BUF_BYTES}
+net.ipv4.tcp_wmem = 4096 65536 ${TUNE_BUF_BYTES}
+net.ipv4.tcp_congestion_control = bbr
+net.core.default_qdisc = fq
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_tw_reuse = 1
+EOF
+}
+
+apply_net_tune() {
+  write_net_tune
+  if [ -n "$PREFIX" ]; then
+    say "Network tuning file written: $TUNE_FILE (dry run: not applied live)."
+    return 0
+  fi
+  # BBR must be loadable; on OpenVZ/LXC kernels the module may not exist.
+  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    modprobe tcp_bbr 2>/dev/null || true
+    mkdir -p "$(dirname "$TUNE_MODLOAD")"
+    printf 'tcp_bbr\n' > "$TUNE_MODLOAD"
+  fi
+  if ! sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+    warn "BBR is not available on this kernel (container?) - tuning file written, but the congestion control stays unchanged."
+  fi
+  if grep -qE '^[[:space:]]*net\.(core|ipv4)\.' /etc/sysctl.conf 2>/dev/null; then
+    warn "/etc/sysctl.conf has net.core/net.ipv4 lines - it is applied AFTER sysctl.d and may override the tuning:"
+    grep -E '^[[:space:]]*net\.(core|ipv4)\.' /etc/sysctl.conf 2>/dev/null | sed 's/^/    /' >&2
+  fi
+  sysctl -p "$TUNE_FILE" >/dev/null 2>&1 || warn "sysctl could not apply every value in $TUNE_FILE - check: sysctl -p $TUNE_FILE"
+  # default_qdisc only shapes interfaces created later; switch the live
+  # default-route interface now so no reboot is needed.
+  if command -v ip >/dev/null 2>&1 && command -v tc >/dev/null 2>&1; then
+    local iface
+    iface="$(ip route show default 2>/dev/null | awk '{print $5; exit}')"
+    if [ -n "$iface" ]; then tc qdisc replace dev "$iface" root fq 2>/dev/null || true; fi
+  fi
+  say "Network tuning on: congestion=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null), rmem_max=$(sysctl -n net.core.rmem_max 2>/dev/null), wmem_max=$(sysctl -n net.core.wmem_max 2>/dev/null)."
+}
+
+remove_net_tune() {
+  if [ -f "$TUNE_FILE" ] || [ -f "$TUNE_MODLOAD" ]; then
+    rm -f "$TUNE_FILE" "$TUNE_MODLOAD"
+    say "Network tuning off: removed $TUNE_FILE (live values stay until reboot or a manual sysctl reset)."
+  fi
+}
+
 # ---------------------------------------------------------- subscription ----
 # Subscription hosting (v1.7, self/both modes): the local fallback site
 # serves two generated files under a random token path in its webroot —
@@ -962,6 +1058,8 @@ state_env_args() {
       printf 'XRAY_DOMAIN=%s\n' "${HY2_SNI:-}"
     fi
   fi
+  [ -n "${NET_TUNE:-}" ] && printf 'XRAY_NET_TUNE=%s\n' "${NET_TUNE}"
+  [ -n "${NET_TUNE_BUF:-}" ] && printf 'XRAY_NET_TUNE_BUF=%s\n' "${NET_TUNE_BUF}"
 }
 
 menu_rerun() { # extra-env... — replace this process with a fresh install run
@@ -999,7 +1097,8 @@ show_menu() {
     say "===== xray-reality menu ====="
     local hy2_disp="off"; [ "${HY2:-off}" = "on" ] && hy2_disp="on (udp ${HY2_PORT:-8443})"
     local sub_disp="off"; [ -n "${SUB_TOKEN:-}" ] && sub_disp="on"
-    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}   sub: ${sub_disp}"
+    local tune_disp="${NET_TUNE:-off}"
+    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}   sub: ${sub_disp}   tune: ${tune_disp}"
     say "  1) status"
     say "  2) show client link"
     say "  3) restart services"
@@ -1014,6 +1113,8 @@ show_menu() {
     say "  8) turn Hysteria2 ${hy2_next}"
     say "  9) uninstall"
     say " 10) subscription (generate / show / reset)"
+    local tune_next="off"; [ "${NET_TUNE:-off}" = "off" ] && tune_next="on"
+    say " 11) turn network tuning ${tune_next}"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -1041,6 +1142,8 @@ show_menu() {
       9) printf 'uninstall everything? [y/N] '; read -r yn || yn=""
          case "$yn" in y|Y) do_uninstall ;; *) say "cancelled." ;; esac ;;
       10) menu_subscription ;;
+      11) say "Re-running with XRAY_NET_TUNE=${tune_next}..."
+         menu_rerun "XRAY_NET_TUNE=${tune_next}" ;;
       0) return 0 ;;
       *) say "invalid choice" ;;
     esac
@@ -1055,12 +1158,13 @@ do_uninstall() {
     systemctl disable --now "$FALLBACK_SERVICE" 2>/dev/null || true
   fi
   rm -f "$SHORTCUT_PATH" "$SETUP_PATH"
+  rm -f "${PREFIX}/etc/sysctl.d/99-xray-net-tune.conf" "${PREFIX}/etc/modules-load.d/tcp_bbr.conf"
   rm -f "${UNIT_DIR}/${SERVICE}.service" "${UNIT_DIR}/${FALLBACK_SERVICE}.service"
   rm -rf "${UNIT_DIR}/${SERVICE}.service.d"
   rm -rf "$CONF_DIR"
   [ -z "${XRAY_BIN:-}" ] && rm -f "${BIN_DIR}/xray"
   [ -z "$PREFIX" ] && systemctl daemon-reload 2>/dev/null || true
-  say "Removed ${SERVICE} (+ fallback if any), its config dir and the managed xray binary."
+  say "Removed ${SERVICE} (+ fallback if any), its config dir, the managed xray binary and the network tuning file (live sysctl values stay until reboot)."
   say "Nothing else on this machine was touched."
   exit 0
 }
@@ -1111,6 +1215,20 @@ if [ -z "$XRAY_HY2_PORT" ] && [ -f "$STATE" ]; then
   XRAY_HY2_PORT="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_PORT:-}" )"
 fi
 XRAY_HY2_PORT="${XRAY_HY2_PORT:-8443}"
+
+# ---- Network tuning (v1.8): env wins, then state, else on.
+if [ -z "$XRAY_NET_TUNE" ] && [ -f "$STATE" ]; then
+  XRAY_NET_TUNE="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${NET_TUNE:-}" )"
+fi
+case "$XRAY_NET_TUNE" in off|0|no) NET_TUNE="off";; *) NET_TUNE="on";; esac
+# Buffer cap in MiB: env wins, then state, else 32.
+if [ -z "$XRAY_NET_TUNE_BUF" ] && [ -f "$STATE" ]; then
+  XRAY_NET_TUNE_BUF="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${NET_TUNE_BUF:-}" )"
+fi
+NET_TUNE_BUF="${XRAY_NET_TUNE_BUF:-32}"
+case "$NET_TUNE_BUF" in ''|*[!0-9]*) die "invalid XRAY_NET_TUNE_BUF: $NET_TUNE_BUF (MiB, integer 4-1024)";; esac
+[ "$NET_TUNE_BUF" -ge 4 ] && [ "$NET_TUNE_BUF" -le 1024 ] || die "XRAY_NET_TUNE_BUF out of range: $NET_TUNE_BUF (MiB, 4-1024)"
+TUNE_BUF_BYTES=$((NET_TUNE_BUF * 1048576))
 if [ "$HY2_ON" = "1" ]; then
   valid_port "$XRAY_HY2_PORT" || die "invalid XRAY_HY2_PORT: $XRAY_HY2_PORT"
   if [ -n "$XRAY_HY2_CERT" ] && [ ! -f "$XRAY_HY2_CERT" ]; then die "XRAY_HY2_CERT not found: $XRAY_HY2_CERT"; fi
@@ -1150,6 +1268,10 @@ if [ "$HY2_ON" = "1" ] && ! ver_ge "$XRAY_VERSION" "26.3.27"; then
 fi
 install_xray
 mkdir -p "$CONF_DIR" "$UNIT_DIR"
+
+# ---- network tuning: applied on every run so the recorded choice
+# survives core upgrades and menu re-runs (never silently reverted).
+if [ "$NET_TUNE" = "on" ]; then apply_net_tune; else remove_net_tune; fi
 
 # ---- resolve mode parameters
 SELF_PORT_SAVED=""; SELF_SNI_SAVED=""
@@ -1234,6 +1356,11 @@ esac
 
 # ---- credentials: reuse state when ports & mode & snis still match the request
 load_state
+# load_state just sourced state.env: an explicit XRAY_NET_TUNE env must
+# win over the recorded NET_TUNE (the resolution above already applied
+# it; this keeps save_state from writing the old value back).
+case "${XRAY_NET_TUNE}" in off|0|no) NET_TUNE="off";; on|1|yes) NET_TUNE="on";; esac
+[ -n "${XRAY_NET_TUNE_BUF:-}" ] && NET_TUNE_BUF="$XRAY_NET_TUNE_BUF"
 if [ -n "${UUID:-}" ] && [ -n "${PRIVATE_KEY:-}" ] \
    && [ "${PORT:-}" = "$XRAY_PORT" ] && [ "${MODE:-}" = "$XRAY_DEST_MODE" ] && [ "${SNI:-}" = "$SNI" ] \
    && [ "${SELF_PORT:-}" = "$SELF_PORT_SAVED" ] && [ "${SELF_SNI:-}" = "$SELF_SNI_SAVED" ]; then

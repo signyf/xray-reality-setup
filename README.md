@@ -116,6 +116,29 @@ sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
 - clash.yaml 里 VLESS 节点带 `support-x25519mlkem768: true`（新版核心 REALITY 必需，缺了 Mihomo 连不上）；Hy2 用自签/自备证书时带 `skip-cert-verify: true`（域名证书时正常校验）。
 - 订阅 URL 等于全部节点凭据，只存放在 state.env（0600）与你自己的客户端里，不要外发；不需要时菜单里关掉即可。external 模式没有本机回落站，不提供订阅托管。
 
+## 网络调优（v1.8 起，默认开）
+
+长距离链路跑不满带宽，多半不是线路问题，是内核缓冲区太小：系统默认 `rmem_max`/`wmem_max` 只有 212992（208 KiB），150ms RTT 下单条 TCP 的窗口上限就这么大，1 Gbps 链路实际只能跑出约 120 Mbps。按 BDP 算（1 Gbps × 150 ms ≈ 19 MB），把上限提到 32 MiB 并对齐 `tcp_rmem`/`tcp_wmem` 第三段，实测单线程可从 15 MB/s 提到 50 MB/s 量级（DMIT 小机实测记录，线路为 CN2 GIA）。
+
+脚本写入 `/etc/sysctl.d/99-xray-net-tune.conf`（99 前缀保证 sysctl.d 内最后加载），内容：
+
+| 参数 | 值 | 作用 |
+| --- | --- | --- |
+| `net.core.rmem_max` / `net.core.wmem_max` | `33554432` | 核心变量：socket 缓冲上限 208 KiB → 32 MiB（MiB 数可用 `XRAY_NET_TUNE_BUF` 改，见下） |
+| `net.ipv4.tcp_rmem` / `net.ipv4.tcp_wmem` | 第三段对齐 `33554432` | 不对齐的话自动调优卡在旧上限 |
+| `net.ipv4.tcp_congestion_control` | `bbr` | BBR 不靠丢包判断拥塞 |
+| `net.core.default_qdisc` | `fq` | BBR 标配；脚本同时对当前默认路由网卡立即 `tc qdisc replace`，不用等重启 |
+| `net.ipv4.tcp_mtu_probing` | `1` | PMTU 黑洞探测，中间设备丢 ICMP 时自动降 MTU |
+| `net.ipv4.tcp_fastopen` | `3` | 客户端+服务端都开，省一次 RTT |
+| `net.ipv4.tcp_slow_start_after_idle` | `0` | 长连接空闲后不重新慢启动 |
+| `net.ipv4.tcp_tw_reuse` | `1` | TIME_WAIT 复用，减少端口耗尽 |
+
+- `tcp_notsent_lowat` **故意不设**：网上教程把它设成最大值等于取消发送队列背压，大文件传输反而更慢，保持内核默认。
+- 开关：`XRAY_NET_TUNE=off`，或 `xr` 菜单第 11 项。选择记入 state（`NET_TUNE`），重跑按记录执行、不会静默改回；关掉时删除 sysctl 文件（已生效的内核值保留到重启或手动 `sysctl` 重置）。卸载脚本时一并删除该文件。
+- 缓冲上限可调（v1.8.1）：`XRAY_NET_TUNE_BUF=<MiB>`（整数 4–1024，默认 32），同时决定 `rmem_max`/`wmem_max` 与 `tcp_rmem`/`tcp_wmem` 第三段。选择记入 state（`NET_TUNE_BUF`），重跑不带参数保持。它是上限不是分配量——每条连接实际用多少由内核按 BDP 自动调，200M 到 1G 的机器默认 32 都够；只有内存特别小的机器才值得往下压。
+- `/etc/sysctl.conf` 在 systemd-sysctl 里比 sysctl.d 更晚加载：里面若有 `net.core`/`net.ipv4` 同名行会盖掉调优，脚本检测到会打印警告，需自行处理那几行。
+- 容器型 VPS（OpenVZ/LXC）内核没有 BBR 模块时脚本会警告并跳过拥塞控制，其余参数照常写入。
+
 ## 与 v2ray-agent 的区别（为什么另写一个）
 
 - Xray 版本写死 26.10.31，下载后先用官方 .dgst 校验 SHA2-256 再安装，不追滚动 master；脚本本身版本固定、可全文审计。
@@ -142,6 +165,8 @@ sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
 | `XRAY_HY2_SNI` | `www.bing.com` | 自签 Hy2 证书的 SNI（用域名证书时忽略） |
 | `XRAY_HY2_CERT`/`XRAY_HY2_KEY` | — | Hy2 显式证书路径（须成对给出） |
 | `XRAY_SUB` | 关 | `on` = 本次运行开启订阅托管（self/both；token 首次生成后记入 state，之后用 xr 菜单第 10 项管理） |
+| `XRAY_NET_TUNE` | state 记录/开 | `on`/`off` = 内核网络调优（BBR + fq + 32 MiB 缓冲等，见「网络调优」节；选择记入 state，也可用 xr 菜单第 11 项切换） |
+| `XRAY_NET_TUNE_BUF` | state 记录/32 | 缓冲上限（MiB，整数 4–1024）：同时决定 rmem/wmem 上限与 tcp_rmem/tcp_wmem 第三段；选择记入 state |
 
 示例：换端口 + 放行 Karing：
 
@@ -178,3 +203,5 @@ sudo bash xray-setup.sh --uninstall   # 卸载（只删本包的服务/配置/�
 - v1.4 复验：nginx 模式 dry-run（self/both）产物正确（独立实例 unit、nginx 1.24 走 `listen ... ssl http2` 分支、state 记录 FALLBACK=nginx）；生成的 nginx 实例实起验证：HTTP/2 与 HTTP/1.1 均 200、60 并发+垃圾连接混入 60/60；`xr` 菜单实测渲染与状态/链接/切换项正常。联调中发现并修复一个真 bug：安装器 umask 077 使 webroot 目录 700、文件 600，nginx 的 nobody worker 读不到会 404——nginx 分支现显式放开目录穿越与 webroot 读权限（state/私钥仍 600）。REALITY 全链路在沙箱只验到“服务端认证通过并发出 egress 拨号”一步：沙箱出口网关会 reset 直连（python 回落站 A/B 同样如此），完整取数未在沙箱复现，以实机为准。
 - v1.6 复验（Hy2）：字段口径以 v26.10.31 官方源码为准（`infra/conf/hysteria.go`、`transport_security.go`）。助手 VM 出站 UDP 被系统级禁止（sendto: operation not permitted），回环 E2E 改在用户 Mac 上用官方 macOS 版 26.10.31（.dgst 哈希已验）实测四象限：正确 auth+obfs+pin → 经隧道取回公网页面；错 obfs / 错 auth / 错 pin → 全部被拒。过程中两个坑已写进上文专节：`--noproxy '*'` 会让 curl 绕过显式 socks 代理（假阳性教训）；26.x freedom 默认拦截内网目标（测试目标须用公网地址）。脚本侧 dry-run 全过：external+Hy2（自签+pin 链接）、external+Hy2+域名、self+Hy2、both+Hy2、关 Hy2（密码保留）、重跑复用、菜单渲染与第 8 项开关行、核心版本门（26.3.13 被拒）、证书成对校验；生成配置均过真二进制 `xray run -test`。Hy2 生成的入站 JSON 与 Mac 实测通过的配置逐字段一致。
 - v1.7 复验（订阅托管）：用脚本函数段 + 伪造 state（self 模式、Hy2 开、域名证书）拼测试台驱动真实 `xr` 菜单第 10 项，全生命周期通过：生成（token 落 state、文件 644/目录 755）→ 重置（旧 token 目录删除、新 URL 生效）→ 关闭（目录删除、state 清空）→ 再生成。产物核对：v2ray.txt 解码得 VLESS/Hy2/AnyTLS 三条链接（AnyTLS 密码与端口正确读自伪造的 sing-box 配置）；clash.yaml 过官方 Mihomo v1.19.34 `mihomo -t` 自检；`--sub-url` 输出与 state 中 token 一致。（回落站对外可达性此前已在 US1 实机验证，本版未重复实机验证。）
+- v1.8 复验（网络调优）：bash -n 通过；沙箱 dry-run（XRAY_ROOT_PREFIX + 官方 26.10.31 二进制）五段状态机全过：全新安装默认开（调优文件落盘、state `NET_TUNE=on`）→ `XRAY_NET_TUNE=off`（文件删除、state=off）→ 不带参数重跑保持 off → `=on` 恢复 → 不带参数重跑保持 on；全程凭据复用不变。`xr` 菜单渲染含 `tune:` 状态与第 11 项开关；`--uninstall` 在 dry-run 前缀下连调优文件一并清掉。联调中发现并修复一个真 bug：凭据段的 `load_state` 会把已解析的 `NET_TUNE` 覆盖回 state 旧值、导致 off 写不进 state——已在 load_state 后按显式 env 重新收口。注意：实机 `sysctl -p` 生效与 `tc qdisc replace` 这一步沙箱 dry-run 按设计跳过（前缀模式不碰宿主机内核），首次实机运行留意脚本打印的 `Network tuning on: congestion=bbr, rmem_max=33554432, wmem_max=33554432` 一行。
+- v1.8.1 复验（缓冲可调）：dry-run 五段全过：默认（文件 33554432、state `NET_TUNE_BUF=32`）→ `XRAY_NET_TUNE_BUF=16`（文件 16777216、state=16）→ 不带参数重跑保持 16 → 改 64（文件 67108864、state=64）→ 非法值 `abc` 与越界值 `2` 均在写任何文件前报错退出。凭据全程复用不变。
