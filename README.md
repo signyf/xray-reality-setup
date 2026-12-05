@@ -2,7 +2,9 @@
 
 只装一个东西：Xray 核心的 VLESS+TCP+REALITY+Vision 入站。独立 systemd 服务 `xray-reality`、独立目录 `/usr/local/etc/xray-reality`，不修改机器上已有的 sing-box / 其他 Xray 安装和它们的配置。
 
-> 版本：v1.7.0（新增订阅托管：self/both 模式下回落站可托管订阅文件，`xr` 菜单第 10 项生成/查看/重置，另有 `--sub-url` 与 `XRAY_SUB=on`，详见下文专节）
+> 版本：v1.9.0（新增 Hy2 端口跳跃 `XRAY_HY2_HOP=on`：iptables REDIRECT 把整段 UDP 端口映射到 Hy2 监听口，`xr` 菜单第 12 项可开关，详见下文 Hysteria2 专节）
+> v1.8.1：网络调优缓冲上限可调 `XRAY_NET_TUNE_BUF`（MiB，默认 32，存 state）；v1.8.0 新增内核网络调优（默认开，`xr` 菜单第 11 项）。
+> v1.7.0：新增订阅托管：self/both 模式下回落站可托管订阅文件，`xr` 菜单第 10 项生成/查看/重置，另有 `--sub-url` 与 `XRAY_SUB=on`，详见下文专节。
 > v1.6.1：修一个重跑坑：旧版用 `systemctl enable --now`，对**已在运行**的服务不重启——重跑后新配置只落在磁盘上、进程还跑旧配置（实测症状：Hy2 配置已写入、服务显示 active、但 UDP 根本没监听、客户端全是 -1）。v1.6.1 起重跑显式 restart，并加了 Hy2 UDP 监听自检。
 > v1.6：新增可选 Hysteria2 入站 `XRAY_HY2=on`：与 VLESS 同一个 Xray 进程、官方 finalmask 方案，详见下文专节；`xr` 菜单第 8 项可开关。
 > v1.5：Xray 核心可自助升级：`xr` 菜单第 6 项或 `XRAY_VERSION=latest` 直接查 GitHub 最新版并升级，官方哈希照常校验；装过的核心版本记入 state，重跑永不静默降级。另修复 v1.4 的 state 读回 bug——回落站选择此前实际记不住，v1.5 起真正生效。
@@ -92,6 +94,7 @@ sudo XRAY_HY2=on bash xray-setup.sh        # 任意 dest 模式都可叠加
 
 - 与 VLESS 装在**同一个 Xray 进程**里（同一个服务、同一份配置多一个入站），用的是 Xray 官方的 Hy2 方案，不是另起 sing-box：协议 `hysteria`（version 2）、QUIC/TLS 传输、**Salamander 混淆走官方 `finalmask`**（旧式协议内 obfs 的官方替代）、外加 HTTP/3 masquerade 伪装代理（探测者会被反代到 bing）。
 - 默认 UDP **8443**（`XRAY_HY2_PORT` 可改）。**与 sing-box 的 Hy2 不能共用同一个 UDP 端口**——机器上已有 sing-box-hy2 占着 8443 时，要么给 Xray 的 Hy2 换端口，要么先退掉 sing-box 那个；脚本检测到 UDP 端口被别人占用会直接报错说明。
+- **端口跳跃（v1.9 起，`XRAY_HY2_HOP=on`）**：Xray 的 Hy2 只监听一个 UDP 口，跳跃在系统层做——iptables REDIRECT 把整段端口（`XRAY_HY2_HOP_PORTS`，默认 `20000-30000`）映射到监听口，和官方 Hysteria2 服务端内部用的同一招。规则由生成的 `/usr/local/etc/xray-reality/hop-rules.sh` 持有，oneshot 服务 `xray-hy2-hop` 负责开机重放；关掉跳跃、关掉 Hy2 或卸载都会把规则清干净。客户端侧：分享链接带 `mport=<范围>`、订阅 clash.yaml 带 `ports` + `hop-interval`（`XRAY_HY2_HOP_INTERVAL`，默认 30 秒）；不认跳跃的客户端照样能连主端口。选择与范围存 state（`HY2_HOP`/`HY2_HOP_PORTS`/`HY2_HOP_INTERVAL`），重跑不带参数保持，`xr` 菜单第 12 项可开关。**云面板/安全组必须放行整段 UDP 范围，不只是监听口**；ufw 已启用时脚本会自动放行整段。
 - 证书按优先级：`XRAY_HY2_CERT`/`XRAY_HY2_KEY` 显式指定 > 本机域名证书（self/both 模式现成的，或 external 模式下显式给 `XRAY_DOMAIN`，同样自动查找/签发） > 自动生成的自签证书（SNI 默认 www.bing.com）。auth 与 obfs 密码首次生成后存 state，重跑不换；关掉再开（`XRAY_HY2=off` 重跑，或 `xr` 菜单第 8 项）密码也保留，旧链接继续有效。
 - 客户端链接：域名证书模式不带 pin（证书会续期，钉死会断）；自签/自备证书模式带 `pinSHA256`（叶子证书 DER 的 SHA-256）。客户端须用 **Xray 内核**（v2rayN / v2rayNG）；sing-box 内核客户端要用 Hy2 需贴完整证书 PEM（自签证书在 `/usr/local/etc/xray-reality/hy2-cert.pem`），链接里的 pinSHA256 对它们无效。
 - 需要 Xray 核心 ≥ 26.3.27（Hy2 传输 2026 年才进核心），版本不够脚本会直接报错并提示升级核心。
@@ -164,6 +167,9 @@ sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
 | `XRAY_HY2_PORT` | `8443` | Hy2 的 UDP 监听端口 |
 | `XRAY_HY2_SNI` | `www.bing.com` | 自签 Hy2 证书的 SNI（用域名证书时忽略） |
 | `XRAY_HY2_CERT`/`XRAY_HY2_KEY` | — | Hy2 显式证书路径（须成对给出） |
+| `XRAY_HY2_HOP` | state 记录/关 | `on` = Hy2 端口跳跃（iptables REDIRECT 整段 UDP → 监听口，v1.9 起）；选择记入 state，也可用 xr 菜单第 12 项切换 |
+| `XRAY_HY2_HOP_PORTS` | state 记录/`20000-30000` | 跳跃端口范围（`起-止`，最多 20000 个口）；记入 state |
+| `XRAY_HY2_HOP_INTERVAL` | state 记录/`30` | 客户端跳跃间隔（秒，5–3600），写进订阅的 hop-interval；记入 state |
 | `XRAY_SUB` | 关 | `on` = 本次运行开启订阅托管（self/both；token 首次生成后记入 state，之后用 xr 菜单第 10 项管理） |
 | `XRAY_NET_TUNE` | state 记录/开 | `on`/`off` = 内核网络调优（BBR + fq + 32 MiB 缓冲等，见「网络调优」节；选择记入 state，也可用 xr 菜单第 11 项切换） |
 | `XRAY_NET_TUNE_BUF` | state 记录/32 | 缓冲上限（MiB，整数 4–1024）：同时决定 rmem/wmem 上限与 tcp_rmem/tcp_wmem 第三段；选择记入 state |

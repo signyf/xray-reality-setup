@@ -80,6 +80,19 @@
 #     also kept in state (NET_TUNE_BUF) — lower it on small-memory
 #     boxes; the caps are ceilings, not allocations, so 32 MiB suits
 #     anything from 200 Mbps up (BDP at 150 ms RTT is ~19 MB).
+#   - Hy2 port hopping (v1.9, XRAY_HY2_HOP=on): the core's hysteria
+#     inbound listens on ONE UDP port; hopping is done at the OS level —
+#     iptables REDIRECT maps the whole hop range (default
+#     20000-30000) onto the listen port, the same trick the official
+#     Hysteria2 server uses internally. A generated helper script owns
+#     the rules and a oneshot systemd unit (xray-hy2-hop) re-applies
+#     them at boot. Clients learn the range from the share link's mport
+#     parameter and the subscription's ports/hop-interval fields; the
+#     listen port itself always works, so clients that ignore hopping
+#     still connect. The choice and range are kept in state
+#     (HY2_HOP / HY2_HOP_PORTS / HY2_HOP_INTERVAL); xr menu item 12
+#     toggles it. NOTE: the cloud panel must allow the WHOLE UDP range,
+#     not just the listen port.
 #
 # Usage:
 #   sudo bash xray-setup.sh                      # external dest mode
@@ -121,6 +134,12 @@
 #                      www.bing.com); ignored when a domain cert is used
 #   XRAY_HY2_CERT/KEY  explicit Hy2 cert paths (default: domain cert if
 #                      any, else a generated self-signed cert)
+#   XRAY_HY2_HOP       on = Hy2 port hopping via iptables REDIRECT
+#                      (default: whatever state recorded, else off)
+#   XRAY_HY2_HOP_PORTS hop range "20000-30000" (default: whatever
+#                      state recorded, else 20000-30000)
+#   XRAY_HY2_HOP_INTERVAL client hop interval in seconds (default:
+#                      whatever state recorded, else 30)
 #   XRAY_SUB           on = enable subscription hosting on this run
 #                      (self/both modes; generates the token once, then
 #                      state keeps it — manage later via xr menu item 10)
@@ -154,6 +173,9 @@ XRAY_HY2_PORT="${XRAY_HY2_PORT:-}"
 XRAY_HY2_SNI="${XRAY_HY2_SNI:-}"
 XRAY_HY2_CERT="${XRAY_HY2_CERT:-}"
 XRAY_HY2_KEY="${XRAY_HY2_KEY:-}"
+XRAY_HY2_HOP="${XRAY_HY2_HOP:-}"
+XRAY_HY2_HOP_PORTS="${XRAY_HY2_HOP_PORTS:-}"
+XRAY_HY2_HOP_INTERVAL="${XRAY_HY2_HOP_INTERVAL:-}"
 XRAY_SUB="${XRAY_SUB:-}"
 XRAY_NET_TUNE="${XRAY_NET_TUNE:-}"
 XRAY_NET_TUNE_BUF="${XRAY_NET_TUNE_BUF:-}"
@@ -211,6 +233,9 @@ HY2_OBFS=${HY2_OBFS:-}
 HY2_SNI=${HY2_SNI:-}
 HY2_CERT_MODE=${HY2_CERT_MODE:-}
 HY2_PIN=${HY2_PIN:-}
+HY2_HOP=${HY2_HOP:-off}
+HY2_HOP_PORTS=${HY2_HOP_PORTS:-}
+HY2_HOP_INTERVAL=${HY2_HOP_INTERVAL:-30}
 SUB_TOKEN=${SUB_TOKEN:-}
 NET_TUNE=${NET_TUNE:-off}
 NET_TUNE_BUF=${NET_TUNE_BUF:-32}
@@ -247,6 +272,8 @@ ensure_deps() {
   fi
   # openssl: Hy2 self-signed cert generation + pin computation
   [ "${HY2_ON:-0}" = "1" ] && { command -v openssl >/dev/null 2>&1 || missing="$missing openssl"; }
+  # iptables: Hy2 port hopping REDIRECT rules
+  [ "${HY2_HOP_ON:-0}" = "1" ] && { command -v iptables >/dev/null 2>&1 || missing="$missing iptables"; }
   [ -z "$missing" ] && return 0
   [ -n "$PREFIX" ] && die "missing tools:$missing (dry run: install them first)"
   if command -v apt-get >/dev/null 2>&1; then
@@ -670,10 +697,12 @@ make_link() { # host port sni tag
 }
 
 make_hy2_link() { # host — pin only for non-domain certs (domain certs
-  # renew, a baked-in pin would break the link at the first renewal)
-  local pin=""
+  # renew, a baked-in pin would break the link at the first renewal);
+  # mport carries the hop range when port hopping is on
+  local pin="" hop=""
   [ -n "${HY2_PIN:-}" ] && pin="&pinSHA256=${HY2_PIN}"
-  echo "hysteria2://${HY2_AUTH}@$1:${HY2_PORT}/?sni=${HY2_SNI}&obfs=salamander&obfs-password=${HY2_OBFS}${pin}#xray-hy2"
+  if [ "${HY2_HOP:-off}" = "on" ] && [ -n "${HY2_HOP_PORTS:-}" ]; then hop="&mport=${HY2_HOP_PORTS}"; fi
+  echo "hysteria2://${HY2_AUTH}@$1:${HY2_PORT}/?sni=${HY2_SNI}&obfs=salamander&obfs-password=${HY2_OBFS}${hop}${pin}#xray-hy2"
 }
 
 print_link() {
@@ -724,10 +753,15 @@ ${lb2}" ;;
     hlink="$(make_hy2_link "$hhost")"
     links="${links}
 ${hlink}"
+    local hop_line=""
+    if [ "${HY2_HOP:-off}" = "on" ] && [ -n "${HY2_HOP_PORTS:-}" ]; then
+      hop_line="
+Port hopping : UDP ${HY2_HOP_PORTS} -> ${HY2_PORT} (iptables REDIRECT; client hop interval ${HY2_HOP_INTERVAL:-30}s)"
+    fi
     hy2_block="
 [Hysteria2 inbound — same Xray process, official finalmask solution]
 Address      : ${hhost}
-Port         : UDP ${HY2_PORT}
+Port         : UDP ${HY2_PORT}${hop_line}
 SNI          : ${HY2_SNI} (cert: ${HY2_CERT_MODE})
 Obfuscation  : salamander (finalmask)
 Share link:
@@ -756,6 +790,10 @@ Notes:
   self-signed or custom cert the link's pinSHA256 does the verification;
   sing-box-core clients would need the full cert PEM instead
   (self-signed cert: ${CONF_DIR}/hy2-cert.pem when present).
+- When the Hy2 block above shows port hopping, the link carries
+  mport=<range>: the cloud panel / security group must allow the
+  WHOLE UDP range, not just the listen port. Clients that ignore
+  mport still connect on the main port.
 - Xray 26.x freedom blocks private-IP targets by default for these
   inbounds — the node cannot be used to reach LAN/private addresses.
 - The link(s) contain full credentials. Do not post them publicly.
@@ -836,6 +874,104 @@ remove_net_tune() {
   fi
 }
 
+# -------------------------------------------------------- Hy2 hopping ------
+# Port hopping (v1.9): Xray's hysteria inbound listens on ONE UDP port;
+# hopping is done at the OS level — iptables REDIRECT maps the whole hop
+# range onto the listen port (the same trick the official Hysteria2
+# server uses internally). A small generated helper script owns the
+# rules (it embeds the range and target port, so removing with the OLD
+# helper always removes the OLD rules), and a oneshot systemd unit
+# re-applies them at boot. Clients learn the range via the share link's
+# mport parameter / the subscription's ports + hop-interval fields; the
+# listen port itself always works, so clients that ignore hopping still
+# connect. NOTE: the cloud panel must allow the WHOLE UDP range.
+HOP_SERVICE="xray-hy2-hop"
+HOP_UNIT="${UNIT_DIR}/${HOP_SERVICE}.service"
+HOP_HELPER="${CONF_DIR}/hop-rules.sh"
+
+hop_range_colon() { printf '%s' "${HY2_HOP_PORTS:-}" | tr '-' ':'; }
+
+write_hop_helper() {
+  mkdir -p "$CONF_DIR"
+  cat > "$HOP_HELPER" <<EOF
+#!/bin/sh
+# Managed by xray-setup.sh (Hy2 port hopping) - regenerated on every
+# install/re-run; manual edits are overwritten.
+PORTS="$(hop_range_colon)"
+TARGET="${HY2_PORT}"
+add_one() {
+  "\$1" -t nat -C PREROUTING -p udp --dport "\$PORTS" -j REDIRECT --to-ports "\$TARGET" 2>/dev/null \\
+    || "\$1" -t nat -A PREROUTING -p udp --dport "\$PORTS" -j REDIRECT --to-ports "\$TARGET"
+}
+del_one() {
+  while "\$1" -t nat -C PREROUTING -p udp --dport "\$PORTS" -j REDIRECT --to-ports "\$TARGET" 2>/dev/null; do
+    "\$1" -t nat -D PREROUTING -p udp --dport "\$PORTS" -j REDIRECT --to-ports "\$TARGET" || break
+  done
+}
+case "\${1:-}" in
+  apply)
+    command -v iptables >/dev/null 2>&1 && add_one iptables
+    command -v ip6tables >/dev/null 2>&1 && { add_one ip6tables || true; }
+    ;;
+  remove)
+    command -v iptables >/dev/null 2>&1 && del_one iptables
+    command -v ip6tables >/dev/null 2>&1 && { del_one ip6tables || true; }
+    ;;
+  *) echo "usage: \$0 apply|remove" >&2; exit 2 ;;
+esac
+EOF
+  chmod 755 "$HOP_HELPER"
+}
+
+write_hop_unit() {
+  mkdir -p "$UNIT_DIR"
+  cat > "$HOP_UNIT" <<EOF
+[Unit]
+Description=Hy2 port hopping REDIRECT rules (UDP ${HY2_HOP_PORTS} -> ${HY2_PORT})
+After=network.target
+Before=${SERVICE}.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=${HOP_HELPER} apply
+ExecStop=${HOP_HELPER} remove
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+apply_hy2_hop() {
+  # Remove the previous ruleset first, using the OLD helper (it embeds
+  # the old range/target — after regeneration that information is gone).
+  if [ -z "$PREFIX" ] && [ -f "$HOP_HELPER" ]; then
+    "$HOP_HELPER" remove >/dev/null 2>&1 || true
+  fi
+  write_hop_helper
+  write_hop_unit
+  if [ -n "$PREFIX" ]; then
+    say "Hy2 port hopping: UDP ${HY2_HOP_PORTS} -> ${HY2_PORT} (dry run: helper + unit written, rules not applied)."
+    return 0
+  fi
+  systemctl daemon-reload
+  systemctl enable "$HOP_SERVICE" >/dev/null 2>&1 || true
+  systemctl restart "$HOP_SERVICE" >/dev/null 2>&1 \
+    || "$HOP_HELPER" apply
+  say "Hy2 port hopping on: UDP ${HY2_HOP_PORTS} -> ${HY2_PORT} (iptables REDIRECT, ${HOP_SERVICE} re-applies at boot). Allow the whole range in the cloud panel."
+}
+
+remove_hy2_hop() {
+  [ -f "$HOP_UNIT" ] || [ -f "$HOP_HELPER" ] || return 0
+  if [ -z "$PREFIX" ]; then
+    [ -f "$HOP_HELPER" ] && "$HOP_HELPER" remove >/dev/null 2>&1 || true
+    systemctl disable --now "$HOP_SERVICE" >/dev/null 2>&1 || true
+  fi
+  rm -f "$HOP_UNIT" "$HOP_HELPER"
+  [ -z "$PREFIX" ] && systemctl daemon-reload 2>/dev/null || true
+  say "Hy2 port hopping off: REDIRECT rules and ${HOP_SERVICE} unit removed."
+}
+
 # ---------------------------------------------------------- subscription ----
 # Subscription hosting (v1.7, self/both modes): the local fallback site
 # serves two generated files under a random token path in its webroot —
@@ -911,10 +1047,13 @@ clash_yaml() { # a compact, complete Mihomo config carrying the same nodes
       names="xray-reality-external, xray-reality-self" ;;
   esac
   if [ "${HY2:-off}" = "on" ]; then
-    local hhost="$LINK_HOST_SAVED" skip=""
+    local hhost="$LINK_HOST_SAVED" skip="" hhop=""
     [ "${HY2_CERT_MODE:-}" = "domain" ] && hhost="$HY2_SNI"
     [ "${HY2_CERT_MODE:-}" = "domain" ] || skip=", skip-cert-verify: true"
-    printf '  - {name: "xray-hy2", type: hysteria2, server: %s, port: %s, password: %s, obfs: salamander, obfs-password: %s, sni: %s%s}\n' "$hhost" "$HY2_PORT" "$HY2_AUTH" "$HY2_OBFS" "$HY2_SNI" "$skip"
+    if [ "${HY2_HOP:-off}" = "on" ] && [ -n "${HY2_HOP_PORTS:-}" ]; then
+      hhop=", ports: ${HY2_HOP_PORTS}, hop-interval: ${HY2_HOP_INTERVAL:-30}"
+    fi
+    printf '  - {name: "xray-hy2", type: hysteria2, server: %s, port: %s, password: %s, obfs: salamander, obfs-password: %s, sni: %s%s%s}\n' "$hhost" "$HY2_PORT" "$HY2_AUTH" "$HY2_OBFS" "$HY2_SNI" "$skip" "$hhop"
     names="${names}, xray-hy2"
   fi
   if anytls_probe; then
@@ -1053,6 +1192,11 @@ state_env_args() {
   if [ "${HY2:-off}" = "on" ]; then
     printf 'XRAY_HY2=on\n'
     printf 'XRAY_HY2_PORT=%s\n' "${HY2_PORT:-8443}"
+    if [ "${HY2_HOP:-off}" = "on" ]; then
+      printf 'XRAY_HY2_HOP=on\n'
+      [ -n "${HY2_HOP_PORTS:-}" ] && printf 'XRAY_HY2_HOP_PORTS=%s\n' "${HY2_HOP_PORTS}"
+      [ -n "${HY2_HOP_INTERVAL:-}" ] && printf 'XRAY_HY2_HOP_INTERVAL=%s\n' "${HY2_HOP_INTERVAL}"
+    fi
     # external mode has no other place recording the Hy2 domain
     if [ "${MODE:-}" = "external" ] && [ "${HY2_CERT_MODE:-}" = "domain" ]; then
       printf 'XRAY_DOMAIN=%s\n' "${HY2_SNI:-}"
@@ -1082,6 +1226,9 @@ menu_status() {
   if [ "${HY2:-off}" = "on" ]; then
     ss -ulnp 2>/dev/null | grep -E ":${HY2_PORT:-8443}[[:space:]]" || say "(hy2 udp ${HY2_PORT:-8443} not listening!)"
   fi
+  if [ "${HY2_HOP:-off}" = "on" ]; then
+    st="$(systemctl is-active "$HOP_SERVICE" 2>/dev/null)"; say "hy2-hop      : ${st:-unknown} (udp ${HY2_HOP_PORTS:-} -> ${HY2_PORT:-8443})"
+  fi
   if [ -f "${CONF_DIR}/fullchain.pem" ] && command -v openssl >/dev/null 2>&1; then
     say "cert expires: $(openssl x509 -enddate -noout -in "${CONF_DIR}/fullchain.pem" 2>/dev/null | cut -d= -f2)"
   fi
@@ -1096,9 +1243,10 @@ show_menu() {
     say ""
     say "===== xray-reality menu ====="
     local hy2_disp="off"; [ "${HY2:-off}" = "on" ] && hy2_disp="on (udp ${HY2_PORT:-8443})"
+    local hop_disp="off"; [ "${HY2_HOP:-off}" = "on" ] && hop_disp="on (udp ${HY2_HOP_PORTS:-} -> ${HY2_PORT:-8443})"
     local sub_disp="off"; [ -n "${SUB_TOKEN:-}" ] && sub_disp="on"
     local tune_disp="${NET_TUNE:-off}"
-    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}   sub: ${sub_disp}   tune: ${tune_disp}"
+    say "mode: ${MODE:-?}   port: ${PORT:-?}   fallback: ${FALLBACK:-python}   hy2: ${hy2_disp}   hop: ${hop_disp}   sub: ${sub_disp}   tune: ${tune_disp}"
     say "  1) status"
     say "  2) show client link"
     say "  3) restart services"
@@ -1115,6 +1263,8 @@ show_menu() {
     say " 10) subscription (generate / show / reset)"
     local tune_next="off"; [ "${NET_TUNE:-off}" = "off" ] && tune_next="on"
     say " 11) turn network tuning ${tune_next}"
+    local hop_next="on"; [ "${HY2_HOP:-off}" = "on" ] && hop_next="off"
+    say " 12) turn Hy2 port hopping ${hop_next}"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -1144,6 +1294,9 @@ show_menu() {
       10) menu_subscription ;;
       11) say "Re-running with XRAY_NET_TUNE=${tune_next}..."
          menu_rerun "XRAY_NET_TUNE=${tune_next}" ;;
+      12) if [ "${HY2:-off}" != "on" ]; then say "Hysteria2 is off - turn it on first (item 8)."; continue; fi
+         say "Re-running with XRAY_HY2_HOP=${hop_next}..."
+         menu_rerun "XRAY_HY2_HOP=${hop_next}" ;;
       0) return 0 ;;
       *) say "invalid choice" ;;
     esac
@@ -1156,15 +1309,20 @@ do_uninstall() {
   if [ -z "$PREFIX" ]; then
     systemctl disable --now "$SERVICE" 2>/dev/null || true
     systemctl disable --now "$FALLBACK_SERVICE" 2>/dev/null || true
+    # Stopping the hop unit runs its ExecStop, which removes the
+    # REDIRECT rules; run the helper once more in case the unit was
+    # already inactive (rules are entries in the live nat table).
+    systemctl disable --now "$HOP_SERVICE" 2>/dev/null || true
+    [ -f "$HOP_HELPER" ] && "$HOP_HELPER" remove >/dev/null 2>&1 || true
   fi
   rm -f "$SHORTCUT_PATH" "$SETUP_PATH"
   rm -f "${PREFIX}/etc/sysctl.d/99-xray-net-tune.conf" "${PREFIX}/etc/modules-load.d/tcp_bbr.conf"
-  rm -f "${UNIT_DIR}/${SERVICE}.service" "${UNIT_DIR}/${FALLBACK_SERVICE}.service"
+  rm -f "${UNIT_DIR}/${SERVICE}.service" "${UNIT_DIR}/${FALLBACK_SERVICE}.service" "$HOP_UNIT"
   rm -rf "${UNIT_DIR}/${SERVICE}.service.d"
   rm -rf "$CONF_DIR"
   [ -z "${XRAY_BIN:-}" ] && rm -f "${BIN_DIR}/xray"
   [ -z "$PREFIX" ] && systemctl daemon-reload 2>/dev/null || true
-  say "Removed ${SERVICE} (+ fallback if any), its config dir, the managed xray binary and the network tuning file (live sysctl values stay until reboot)."
+  say "Removed ${SERVICE} (+ fallback if any), its config dir, the managed xray binary, the network tuning file (live sysctl values stay until reboot) and the Hy2 port-hopping rules/unit if any."
   say "Nothing else on this machine was touched."
   exit 0
 }
@@ -1215,6 +1373,37 @@ if [ -z "$XRAY_HY2_PORT" ] && [ -f "$STATE" ]; then
   XRAY_HY2_PORT="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_PORT:-}" )"
 fi
 XRAY_HY2_PORT="${XRAY_HY2_PORT:-8443}"
+
+# ---- Hy2 port hopping (v1.9): env wins, then state, else off. The
+# recorded preference survives Hy2 itself being off (same pattern as
+# HY2_PORT); HY2_HOP_ON is the effective flag (preference on AND Hy2 on).
+if [ -z "$XRAY_HY2_HOP" ] && [ -f "$STATE" ]; then
+  XRAY_HY2_HOP="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP:-}" )"
+fi
+case "$XRAY_HY2_HOP" in on|1|yes) HY2_HOP="on";; *) HY2_HOP="off";; esac
+if [ -z "$XRAY_HY2_HOP_PORTS" ] && [ -f "$STATE" ]; then
+  XRAY_HY2_HOP_PORTS="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_PORTS:-}" )"
+fi
+HY2_HOP_PORTS="${XRAY_HY2_HOP_PORTS:-20000-30000}"
+if [ -z "$XRAY_HY2_HOP_INTERVAL" ] && [ -f "$STATE" ]; then
+  XRAY_HY2_HOP_INTERVAL="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_INTERVAL:-}" )"
+fi
+HY2_HOP_INTERVAL="${XRAY_HY2_HOP_INTERVAL:-30}"
+case "$HY2_HOP_INTERVAL" in ''|*[!0-9]*) die "invalid XRAY_HY2_HOP_INTERVAL: $HY2_HOP_INTERVAL (seconds, integer)";; esac
+[ "$HY2_HOP_INTERVAL" -ge 5 ] && [ "$HY2_HOP_INTERVAL" -le 3600 ] || die "XRAY_HY2_HOP_INTERVAL out of range: $HY2_HOP_INTERVAL (5-3600)"
+HY2_HOP_ON=0
+[ "$HY2_ON" = "1" ] && [ "$HY2_HOP" = "on" ] && HY2_HOP_ON=1
+if [ "$HY2_HOP_ON" = "1" ]; then
+  case "$HY2_HOP_PORTS" in *[!0-9-]*) die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS (format: 20000-30000)";; esac
+  [ "$(printf '%s' "$HY2_HOP_PORTS" | tr -cd '-' | wc -c)" = "1" ] || die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS (format: 20000-30000)"
+  HOP_LO="${HY2_HOP_PORTS%%-*}"; HOP_HI="${HY2_HOP_PORTS##*-}"
+  valid_port "$HOP_LO" && valid_port "$HOP_HI" || die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS"
+  [ "$HOP_LO" -lt "$HOP_HI" ] || die "XRAY_HY2_HOP_PORTS must be an increasing range: $HY2_HOP_PORTS"
+  [ $((HOP_HI - HOP_LO + 1)) -le 20000 ] || die "XRAY_HY2_HOP_PORTS range too wide (max 20000 ports): $HY2_HOP_PORTS"
+  if [ "$HOP_LO" -le "$XRAY_HY2_PORT" ] && [ "$XRAY_HY2_PORT" -le "$HOP_HI" ]; then
+    warn "hop range $HY2_HOP_PORTS includes the Hy2 listen port $XRAY_HY2_PORT - harmless (it redirects to itself), just noting it."
+  fi
+fi
 
 # ---- Network tuning (v1.8): env wins, then state, else on.
 if [ -z "$XRAY_NET_TUNE" ] && [ -f "$STATE" ]; then
@@ -1361,6 +1550,13 @@ load_state
 # it; this keeps save_state from writing the old value back).
 case "${XRAY_NET_TUNE}" in off|0|no) NET_TUNE="off";; on|1|yes) NET_TUNE="on";; esac
 [ -n "${XRAY_NET_TUNE_BUF:-}" ] && NET_TUNE_BUF="$XRAY_NET_TUNE_BUF"
+# Same for the hop settings: load_state just overwrote them with the
+# recorded values; explicit env (already resolved above) must win back.
+case "${XRAY_HY2_HOP}" in on|1|yes) HY2_HOP="on";; off|0|no) HY2_HOP="off";; esac
+[ -n "${XRAY_HY2_HOP_PORTS:-}" ] && HY2_HOP_PORTS="$XRAY_HY2_HOP_PORTS"
+[ -n "${XRAY_HY2_HOP_INTERVAL:-}" ] && HY2_HOP_INTERVAL="$XRAY_HY2_HOP_INTERVAL"
+HY2_HOP_ON=0
+[ "$HY2_ON" = "1" ] && [ "${HY2_HOP:-off}" = "on" ] && HY2_HOP_ON=1
 if [ -n "${UUID:-}" ] && [ -n "${PRIVATE_KEY:-}" ] \
    && [ "${PORT:-}" = "$XRAY_PORT" ] && [ "${MODE:-}" = "$XRAY_DEST_MODE" ] && [ "${SNI:-}" = "$SNI" ] \
    && [ "${SELF_PORT:-}" = "$SELF_PORT_SAVED" ] && [ "${SELF_SNI:-}" = "$SELF_SNI_SAVED" ]; then
@@ -1444,10 +1640,15 @@ if [ -z "$PREFIX" ]; then
   fw_args=("${XRAY_PORT}/tcp")
   [ "$XRAY_DEST_MODE" = "both" ] && fw_args+=("${XRAY_SELF_PORT}/tcp")
   [ "$HY2_ON" = "1" ] && fw_args+=("${XRAY_HY2_PORT}/udp")
+  [ "$HY2_HOP_ON" = "1" ] && fw_args+=("$(hop_range_colon)/udp")
   open_firewall "${fw_args[@]}"
 else
   say "Dry local run (prefix set): systemd steps skipped."
 fi
+
+# ---- Hy2 port hopping: (re)apply the REDIRECT ruleset, or make sure a
+# previous one is fully gone (Hy2 off, or hopping turned off).
+if [ "$HY2_HOP_ON" = "1" ]; then apply_hy2_hop; else remove_hy2_hop; fi
 
 if [ -z "$PREFIX" ]; then
   case "$XRAY_DEST_MODE" in
@@ -1472,6 +1673,7 @@ fi
 install_shortcut
 say ""
 hy2_done=""; [ "$HY2_ON" = "1" ] && hy2_done=" and UDP ${XRAY_HY2_PORT} (Hysteria2)"
+[ "$HY2_HOP_ON" = "1" ] && hy2_done="${hy2_done} + UDP ${HY2_HOP_PORTS} (Hy2 port hopping)"
 if [ "$XRAY_DEST_MODE" = "both" ]; then
   say "Done. Firewall/cloud panel: allow TCP ${XRAY_PORT} and TCP ${XRAY_SELF_PORT}${hy2_done} inbound if this is a fresh box."
 else
