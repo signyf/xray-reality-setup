@@ -82,8 +82,9 @@
 #     anything from 200 Mbps up (BDP at 150 ms RTT is ~19 MB).
 #   - Hy2 port hopping (v1.9, XRAY_HY2_HOP=on): the core's hysteria
 #     inbound listens on ONE UDP port; hopping is done at the OS level —
-#     iptables REDIRECT maps the whole hop range (default
-#     20000-30000) onto the listen port, the same trick the official
+#     iptables REDIRECT maps the whole hop range (a per-install
+#     random 8192-port block by default since v1.9.1) onto the listen
+#     port, the same trick the official
 #     Hysteria2 server uses internally. A generated helper script owns
 #     the rules and a oneshot systemd unit (xray-hy2-hop) re-applies
 #     them at boot. Clients learn the range from the share link's mport
@@ -137,7 +138,8 @@
 #   XRAY_HY2_HOP       on = Hy2 port hopping via iptables REDIRECT
 #                      (default: whatever state recorded, else off)
 #   XRAY_HY2_HOP_PORTS hop range "20000-30000" (default: whatever
-#                      state recorded, else 20000-30000)
+#                      state recorded, else a random 8192-port block
+#                      in 10000-32766 generated on first enable)
 #   XRAY_HY2_HOP_INTERVAL client hop interval in seconds (default:
 #                      whatever state recorded, else 30)
 #   XRAY_SUB           on = enable subscription hosting on this run
@@ -1384,7 +1386,7 @@ case "$XRAY_HY2_HOP" in on|1|yes) HY2_HOP="on";; *) HY2_HOP="off";; esac
 if [ -z "$XRAY_HY2_HOP_PORTS" ] && [ -f "$STATE" ]; then
   XRAY_HY2_HOP_PORTS="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_PORTS:-}" )"
 fi
-HY2_HOP_PORTS="${XRAY_HY2_HOP_PORTS:-20000-30000}"
+HY2_HOP_PORTS="${XRAY_HY2_HOP_PORTS:-}"
 if [ -z "$XRAY_HY2_HOP_INTERVAL" ] && [ -f "$STATE" ]; then
   XRAY_HY2_HOP_INTERVAL="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_INTERVAL:-}" )"
 fi
@@ -1393,6 +1395,21 @@ case "$HY2_HOP_INTERVAL" in ''|*[!0-9]*) die "invalid XRAY_HY2_HOP_INTERVAL: $HY
 [ "$HY2_HOP_INTERVAL" -ge 5 ] && [ "$HY2_HOP_INTERVAL" -le 3600 ] || die "XRAY_HY2_HOP_INTERVAL out of range: $HY2_HOP_INTERVAL (5-3600)"
 HY2_HOP_ON=0
 [ "$HY2_ON" = "1" ] && [ "$HY2_HOP" = "on" ] && HY2_HOP_ON=1
+# v1.9.1: no range from env or state -> generate a per-install random
+# 8192-port block on first enable (start 10000-24575, end <= 32766:
+# below the default ephemeral range 32768+, so the REDIRECT cannot
+# swallow replies to this machine's own outbound UDP). The generated
+# value is written back through XRAY_HY2_HOP_PORTS so the post-load
+# win-back keeps it, and save_state then persists it — re-runs and
+# menu toggles reuse the same range, clients never see it change.
+if [ "$HY2_HOP_ON" = "1" ] && [ -z "$HY2_HOP_PORTS" ]; then
+  HOP_SEED="$(od -An -tu2 -N2 /dev/urandom 2>/dev/null | tr -d ' ')"
+  case "$HOP_SEED" in ''|*[!0-9]*) HOP_SEED=0;; esac
+  HOP_GEN_LO=$(( 10000 + HOP_SEED % 14576 ))
+  HY2_HOP_PORTS="${HOP_GEN_LO}-$((HOP_GEN_LO + 8191))"
+  XRAY_HY2_HOP_PORTS="$HY2_HOP_PORTS"
+  say "Hy2 port hopping: generated a random 8192-port range for this install: UDP ${HY2_HOP_PORTS} (kept in state; set XRAY_HY2_HOP_PORTS to choose your own)."
+fi
 if [ "$HY2_HOP_ON" = "1" ]; then
   case "$HY2_HOP_PORTS" in *[!0-9-]*) die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS (format: 20000-30000)";; esac
   [ "$(printf '%s' "$HY2_HOP_PORTS" | tr -cd '-' | wc -c)" = "1" ] || die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS (format: 20000-30000)"
