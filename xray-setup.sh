@@ -137,9 +137,12 @@
 #                      any, else a generated self-signed cert)
 #   XRAY_HY2_HOP       on = Hy2 port hopping via iptables REDIRECT
 #                      (default: whatever state recorded, else off)
-#   XRAY_HY2_HOP_PORTS hop range "20000-30000" (default: whatever
-#                      state recorded, else a random 8192-port block
-#                      in 10000-32766 generated on first enable)
+#   XRAY_HY2_HOP_PORTS hop range "20000-30000", or "random" (v1.9.2:
+#                      generate a FRESH random block on this run,
+#                      replacing the recorded one; xr menu item 13).
+#                      Default: whatever state recorded, else a
+#                      random 8192-port block in 10000-32766 generated
+#                      on first enable
 #   XRAY_HY2_HOP_INTERVAL client hop interval in seconds (default:
 #                      whatever state recorded, else 30)
 #   XRAY_SUB           on = enable subscription hosting on this run
@@ -1267,6 +1270,7 @@ show_menu() {
     say " 11) turn network tuning ${tune_next}"
     local hop_next="on"; [ "${HY2_HOP:-off}" = "on" ] && hop_next="off"
     say " 12) turn Hy2 port hopping ${hop_next}"
+    say " 13) regenerate Hy2 hop range (fresh random 8192)"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -1299,6 +1303,10 @@ show_menu() {
       12) if [ "${HY2:-off}" != "on" ]; then say "Hysteria2 is off - turn it on first (item 8)."; continue; fi
          say "Re-running with XRAY_HY2_HOP=${hop_next}..."
          menu_rerun "XRAY_HY2_HOP=${hop_next}" ;;
+      13) if [ "${HY2:-off}" != "on" ]; then say "Hysteria2 is off - turn it on first (item 8)."; continue; fi
+         if [ "${HY2_HOP:-off}" != "on" ]; then say "Port hopping is off - turn it on first (item 12)."; continue; fi
+         say "Re-running with XRAY_HY2_HOP_PORTS=random (recorded range ${HY2_HOP_PORTS:-none} will be replaced)..."
+         menu_rerun "XRAY_HY2_HOP_PORTS=random" ;;
       0) return 0 ;;
       *) say "invalid choice" ;;
     esac
@@ -1387,6 +1395,23 @@ if [ -z "$XRAY_HY2_HOP_PORTS" ] && [ -f "$STATE" ]; then
   XRAY_HY2_HOP_PORTS="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_PORTS:-}" )"
 fi
 HY2_HOP_PORTS="${XRAY_HY2_HOP_PORTS:-}"
+# v1.9.2: XRAY_HY2_HOP_PORTS=random is a one-shot instruction (xr menu
+# item 13): generate a FRESH random range on this run, replacing the
+# recorded one. It is never a value that may land in state — resolve it
+# to a flag plus the previously recorded range, and point
+# XRAY_HY2_HOP_PORTS back at that recorded value so the post-load
+# win-back cannot resurrect the literal word "random"; the generation
+# block below overwrites both when hopping is effectively on.
+HOP_RANDOMIZE=0; HOP_PREV_PORTS=""
+if [ "$HY2_HOP_PORTS" = "random" ]; then
+  HOP_RANDOMIZE=1
+  HY2_HOP_PORTS=""
+  if [ -f "$STATE" ]; then
+    HY2_HOP_PORTS="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_PORTS:-}" )"
+  fi
+  HOP_PREV_PORTS="$HY2_HOP_PORTS"
+  XRAY_HY2_HOP_PORTS="$HY2_HOP_PORTS"
+fi
 if [ -z "$XRAY_HY2_HOP_INTERVAL" ] && [ -f "$STATE" ]; then
   XRAY_HY2_HOP_INTERVAL="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_INTERVAL:-}" )"
 fi
@@ -1402,13 +1427,22 @@ HY2_HOP_ON=0
 # value is written back through XRAY_HY2_HOP_PORTS so the post-load
 # win-back keeps it, and save_state then persists it — re-runs and
 # menu toggles reuse the same range, clients never see it change.
-if [ "$HY2_HOP_ON" = "1" ] && [ -z "$HY2_HOP_PORTS" ]; then
+# v1.9.2: the same generation also runs when XRAY_HY2_HOP_PORTS=random
+# was given (HOP_RANDOMIZE), replacing the recorded range on purpose.
+if [ "$HOP_RANDOMIZE" = "1" ] && [ "$HY2_HOP_ON" != "1" ]; then
+  warn "XRAY_HY2_HOP_PORTS=random ignored: Hy2 port hopping is not on (recorded range kept)."
+fi
+if [ "$HY2_HOP_ON" = "1" ] && { [ -z "$HY2_HOP_PORTS" ] || [ "$HOP_RANDOMIZE" = "1" ]; }; then
   HOP_SEED="$(od -An -tu2 -N2 /dev/urandom 2>/dev/null | tr -d ' ')"
   case "$HOP_SEED" in ''|*[!0-9]*) HOP_SEED=0;; esac
   HOP_GEN_LO=$(( 10000 + HOP_SEED % 14576 ))
   HY2_HOP_PORTS="${HOP_GEN_LO}-$((HOP_GEN_LO + 8191))"
   XRAY_HY2_HOP_PORTS="$HY2_HOP_PORTS"
-  say "Hy2 port hopping: generated a random 8192-port range for this install: UDP ${HY2_HOP_PORTS} (kept in state; set XRAY_HY2_HOP_PORTS to choose your own)."
+  if [ "$HOP_RANDOMIZE" = "1" ] && [ -n "$HOP_PREV_PORTS" ]; then
+    say "Hy2 port hopping: regenerated a random 8192-port range: UDP ${HY2_HOP_PORTS} (replaces ${HOP_PREV_PORTS}; kept in state - update the cloud panel range and re-import client links; subscriptions refresh automatically)."
+  else
+    say "Hy2 port hopping: generated a random 8192-port range for this install: UDP ${HY2_HOP_PORTS} (kept in state; set XRAY_HY2_HOP_PORTS to choose your own)."
+  fi
 fi
 if [ "$HY2_HOP_ON" = "1" ]; then
   case "$HY2_HOP_PORTS" in *[!0-9-]*) die "invalid XRAY_HY2_HOP_PORTS: $HY2_HOP_PORTS (format: 20000-30000)";; esac

@@ -2,7 +2,8 @@
 
 只装一个东西：Xray 核心的 VLESS+TCP+REALITY+Vision 入站。独立 systemd 服务 `xray-reality`、独立目录 `/usr/local/etc/xray-reality`，不修改机器上已有的 sing-box / 其他 Xray 安装和它们的配置。
 
-> 版本：v1.9.1（端口跳跃默认范围改为每台随机：首次开启且未指定 `XRAY_HY2_HOP_PORTS` 时，随机生成一段 8192 口（10000–32766）并存入 state，之后重跑/开关都不变；已记录范围的机器不受影响）
+> 版本：v1.9.2（新增换段设置：`xr` 菜单第 13 项「重新生成随机跳跃段」，或 `XRAY_HY2_HOP_PORTS=random` 重跑——给已记录旧段的机器换一段新的随机 8192 口段并存入 state；换段后需同步改云面板放行段与重新导入链接，订阅自动刷新）
+> v1.9.1：端口跳跃默认范围改为每台随机：首次开启且未指定 `XRAY_HY2_HOP_PORTS` 时，随机生成一段 8192 口（10000–32766）并存入 state，之后重跑/开关都不变；已记录范围的机器不受影响。
 > v1.9.0：新增 Hy2 端口跳跃 `XRAY_HY2_HOP=on`：iptables REDIRECT 把整段 UDP 端口映射到 Hy2 监听口，`xr` 菜单第 12 项可开关，详见下文 Hysteria2 专节。
 > v1.8.1：网络调优缓冲上限可调 `XRAY_NET_TUNE_BUF`（MiB，默认 32，存 state）；v1.8.0 新增内核网络调优（默认开，`xr` 菜单第 11 项）。
 > v1.7.0：新增订阅托管：self/both 模式下回落站可托管订阅文件，`xr` 菜单第 10 项生成/查看/重置，另有 `--sub-url` 与 `XRAY_SUB=on`，详见下文专节。
@@ -169,7 +170,7 @@ sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
 | `XRAY_HY2_SNI` | `www.bing.com` | 自签 Hy2 证书的 SNI（用域名证书时忽略） |
 | `XRAY_HY2_CERT`/`XRAY_HY2_KEY` | — | Hy2 显式证书路径（须成对给出） |
 | `XRAY_HY2_HOP` | state 记录/关 | `on` = Hy2 端口跳跃（iptables REDIRECT 整段 UDP → 监听口，v1.9 起）；选择记入 state，也可用 xr 菜单第 12 项切换 |
-| `XRAY_HY2_HOP_PORTS` | state 记录/首次开启随机生成 | 跳跃端口范围（`起-止`，最多 20000 个口）；不指定时 v1.9.1 起随机生成 8192 口段（10000–32766）并记入 state，之后不变 |
+| `XRAY_HY2_HOP_PORTS` | state 记录/首次开启随机生成 | 跳跃端口范围（`起-止`，最多 20000 个口）；不指定时 v1.9.1 起随机生成 8192 口段（10000–32766）并记入 state，之后不变；填 `random`（或 xr 菜单第 13 项）= 本次重新生成一段新的随机段替换旧段（v1.9.2） |
 | `XRAY_HY2_HOP_INTERVAL` | state 记录/`30` | 客户端跳跃间隔（秒，5–3600），写进订阅的 hop-interval；记入 state |
 | `XRAY_SUB` | 关 | `on` = 本次运行开启订阅托管（self/both；token 首次生成后记入 state，之后用 xr 菜单第 10 项管理） |
 | `XRAY_NET_TUNE` | state 记录/开 | `on`/`off` = 内核网络调优（BBR + fq + 32 MiB 缓冲等，见「网络调优」节；选择记入 state，也可用 xr 菜单第 11 项切换） |
