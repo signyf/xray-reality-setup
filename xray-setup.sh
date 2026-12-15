@@ -432,7 +432,7 @@ issue_cert() { # domain — issue via acme.sh standalone (Let's Encrypt, ECC)
     return 1
   fi
   say "No certificate found for $1 — issuing one with acme.sh (Let's Encrypt, standalone)..."
-  "$acme" --issue -d "$1" --standalone --server letsencrypt --keylength ec-256
+  "$acme" --issue -d "$1" --standalone --server letsencrypt --keylength ec-384
 }
 
 # ------------------------------------------------------------- fallback ----

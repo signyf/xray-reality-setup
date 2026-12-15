@@ -2,7 +2,8 @@
 
 只装一个东西：Xray 核心的 VLESS+TCP+REALITY+Vision 入站。独立 systemd 服务 `xray-reality`、独立目录 `/usr/local/etc/xray-reality`，不修改机器上已有的 sing-box / 其他 Xray 安装和它们的配置。
 
-> 版本：v1.9.2（新增换段设置：`xr` 菜单第 13 项「重新生成随机跳跃段」，或 `XRAY_HY2_HOP_PORTS=random` 重跑——给已记录旧段的机器换一段新的随机 8192 口段并存入 state；换段后需同步改云面板放行段与重新导入链接，订阅自动刷新）
+> 版本：v1.9.3（修复 acme.sh 新版拒绝 ec-256 导致 self 模式证书签发失败：签发改用 ec-384，2026-12-15 NTT 新机实测触发）
+> v1.9.2（新增换段设置：`xr` 菜单第 13 项「重新生成随机跳跃段」，或 `XRAY_HY2_HOP_PORTS=random` 重跑——给已记录旧段的机器换一段新的随机 8192 口段并存入 state；换段后需同步改云面板放行段与重新导入链接，订阅自动刷新）
 > v1.9.1：端口跳跃默认范围改为每台随机：首次开启且未指定 `XRAY_HY2_HOP_PORTS` 时，随机生成一段 8192 口（10000–32766）并存入 state，之后重跑/开关都不变；已记录范围的机器不受影响。
 > v1.9.0：新增 Hy2 端口跳跃 `XRAY_HY2_HOP=on`：iptables REDIRECT 把整段 UDP 端口映射到 Hy2 监听口，`xr` 菜单第 12 项可开关，详见下文 Hysteria2 专节。
 > v1.8.1：网络调优缓冲上限可调 `XRAY_NET_TUNE_BUF`（MiB，默认 32，存 state）；v1.8.0 新增内核网络调优（默认开，`xr` 菜单第 11 项）。
