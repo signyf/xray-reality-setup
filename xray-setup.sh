@@ -97,6 +97,26 @@
 #     80, needed by acme.sh renewals) for VLESS in self/both mode is
 #     refused. Hy2 is UDP: the same number as a TCP VLESS port is NOT
 #     a conflict.
+#   - Random VLESS port (v1.9.5): XRAY_PORT=random (both mode:
+#     XRAY_SELF_PORT=random for the self inbound), the fresh-install
+#     prompt's option 3, or "r" in xr menu item 14 draws a random
+#     high port instead of 443/custom. "Reliable" here means: drawn
+#     from 20000-32766 (high, but below Linux's default ephemeral
+#     range 32768+, so it cannot clash with this machine's own
+#     outbound connections), skipping well-known service ports in
+#     that range, the fallback site (10443), acme's 80, the other
+#     inbound's port, the current port being switched away from, and
+#     the recorded Hy2 hop range; each draw is verified free with ss
+#     and redrawn when occupied (100 tries, then it errors out and
+#     changes nothing). The DRAWN NUMBER is what lands in state
+#     (PORT/SELF_PORT) — the word "random" is never recorded, so
+#     re-runs without the env keep the drawn port and never redraw;
+#     asking for random again draws a fresh one. Credentials, links
+#     and subscriptions follow the normal v1.9.4 switch path. NOTE
+#     the tradeoff: REALITY on a random high port is more conspicuous
+#     than on 443 (which looks like ordinary HTTPS) — random is for
+#     when 443 is taken or blocked, and the cloud panel must allow
+#     the drawn TCP port.
 #   - Hy2 port hopping (v1.9, XRAY_HY2_HOP=on): the core's hysteria
 #     inbound listens on ONE UDP port; hopping is done at the OS level —
 #     iptables REDIRECT maps the whole hop range (a per-install
@@ -128,13 +148,17 @@
 #                      downgrade after a manual core upgrade)
 #   XRAY_PORT          VLESS listen port          (default: whatever state
 #                      recorded, else 443; fresh interactive installs ask
-#                      443-or-custom. In both mode this is the external
-#                      inbound's port. Re-running with a different value
-#                      switches the port, credentials kept — xr menu
-#                      item 14 does the same interactively)
+#                      443 / custom / random. "random" draws a free high
+#                      port in 20000-32766 (see header) and records the
+#                      drawn number in state. In both mode this is the
+#                      external inbound's port. Re-running with a
+#                      different value switches the port, credentials
+#                      kept — xr menu item 14 does the same
+#                      interactively, "r" there means random)
 #   XRAY_SELF_PORT     self inbound port in both mode (default: whatever
 #                      state recorded, else 8443, auto-shifted if it would
-#                      collide with XRAY_PORT)
+#                      collide with XRAY_PORT; "random" draws like
+#                      XRAY_PORT=random)
 #   XRAY_DEST_MODE     external | self | both     (default external)
 #   XRAY_DEST_HOST     external dest host         (default files.pythonhosted.org)
 #   XRAY_DOMAIN        your domain (self mode, required there)
@@ -185,7 +209,7 @@ set -u
 
 XRAY_VERSION="${XRAY_VERSION:-}"
 PIN_VERSION="26.10.31"
-SCRIPT_VERSION="1.9.4"
+SCRIPT_VERSION="1.9.5"
 XRAY_PORT_ENV="${XRAY_PORT:-}"
 XRAY_SELF_PORT_ENV="${XRAY_SELF_PORT:-}"
 XRAY_PORT="${XRAY_PORT:-443}"
@@ -257,6 +281,57 @@ check_vless_port_reserved() {
     [ "$1" != "$FALLBACK_PORT" ] || die "$2 port $1 collides with the local fallback site (127.0.0.1:${FALLBACK_PORT}) — pick another port"
     [ "$1" != "80" ] || die "$2 port 80 must stay free for acme.sh certificate renewals (HTTP-01) in self/both mode — pick another port"
   fi
+}
+
+# ---- random VLESS port (v1.9.5) -------------------------------------
+# Draw range: high ports, but below Linux's default ephemeral range
+# (32768+), so a drawn listener cannot clash with this machine's own
+# outbound connections. Well-known service ports inside the range are
+# skipped, as are the fallback site, acme's 80, the recorded Hy2 hop
+# range, and any ports the caller passes as exclusions (current port,
+# the other inbound). Each draw is verified free via ss and redrawn
+# when occupied. Only the drawn NUMBER is ever recorded in state.
+RANDOM_PORT_LO=20000
+RANDOM_PORT_HI=32766
+RANDOM_PORT_KNOWN=" 20000 21025 25565 27015 27016 27017 27018 27019 27020 27021 27022 27023 27024 27025 27026 27027 27028 27029 27030 28015 30000 32400 "
+is_random_spec() { case "$1" in random|Random|RANDOM) return 0;; *) return 1;; esac; }
+hop_range_contains() { # port — is it inside the recorded Hy2 hop range?
+  local range="${XRAY_HY2_HOP_PORTS:-}" lo hi
+  case "$range" in *[!0-9-]*|"") range="${HY2_HOP_PORTS:-}";; esac
+  case "$range" in *[!0-9-]*|"")
+    if [ -f "$STATE" ]; then
+      range="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${HY2_HOP_PORTS:-}" )"
+    fi ;;
+  esac
+  case "$range" in *-*) ;; *) return 1;; esac
+  lo="${range%%-*}"; hi="${range##*-}"
+  valid_port "$lo" && valid_port "$hi" || return 1
+  [ "$1" -ge "$lo" ] && [ "$1" -le "$hi" ]
+}
+pick_random_port() { # [excluded-port ...] — prints a free random port
+  local tries=0 cand seed ex skip
+  while [ "$tries" -lt 100 ]; do
+    tries=$((tries + 1))
+    seed="$(od -An -tu4 -N4 /dev/urandom 2>/dev/null | tr -d ' ')"
+    case "$seed" in ''|*[!0-9]*) seed=$((RANDOM * 32768 + RANDOM));; esac
+    cand=$(( RANDOM_PORT_LO + seed % (RANDOM_PORT_HI - RANDOM_PORT_LO + 1) ))
+    case "$RANDOM_PORT_KNOWN" in *" $cand "*) continue;; esac
+    [ "$cand" != "$FALLBACK_PORT" ] && [ "$cand" != "80" ] || continue
+    skip=0
+    for ex in "$@"; do
+      [ -n "$ex" ] && [ "$cand" = "$ex" ] && { skip=1; break; }
+    done
+    [ "$skip" = "1" ] && continue
+    hop_range_contains "$cand" && continue
+    tcp_port_listening "$cand" && continue
+    printf '%s' "$cand"
+    return 0
+  done
+  return 1
+}
+say_random_port() { # label port
+  say "$1: drew random TCP port $2 (range ${RANDOM_PORT_LO}-${RANDOM_PORT_HI}, verified free; the number is recorded in state, re-runs keep it)."
+  say "NOTE: a random high port is more conspicuous than 443 (which looks like ordinary HTTPS) — random suits 443 being taken/blocked. Allow TCP $2 in the cloud panel/firewall."
 }
 
 # ---------------------------------------------------------------- state ----
@@ -1305,9 +1380,18 @@ menu_switch_port() {
       *) say "invalid choice"; return 0 ;;
     esac
   fi
-  printf 'new TCP port for the %s inbound (current %s, empty=cancel): ' "$label" "$cur"
+  local otherp=""
+  if [ "${MODE:-}" = "both" ]; then
+    otherp="${SELF_PORT:-8443}"; [ "$which" = "self" ] && otherp="${PORT:-443}"
+  fi
+  printf 'new TCP port for the %s inbound (current %s; number, or r = random high port, empty=cancel): ' "$label" "$cur"
   read -r newp || return 0
   [ -n "$newp" ] || { say "cancelled."; return 0; }
+  if [ "$newp" = "r" ] || is_random_spec "$newp"; then
+    newp="$(pick_random_port "$cur" "$otherp")" || {
+      say "could not find a free random port after 100 tries — nothing changed."; return 0; }
+    say_random_port "random ${label} port" "$newp"
+  fi
   if ! valid_port "$newp"; then
     say "invalid port: $newp (integer 1-65535) — nothing changed."; return 0
   fi
@@ -1322,7 +1406,6 @@ menu_switch_port() {
     say "TCP 80 must stay free for acme.sh renewals — pick another port. Nothing changed."; return 0
   fi
   if [ "${MODE:-}" = "both" ]; then
-    local otherp="${SELF_PORT:-8443}"; [ "$which" = "self" ] && otherp="${PORT:-443}"
     if [ "$newp" = "$otherp" ]; then
       say "TCP $newp is the other VLESS inbound's port — pick another port. Nothing changed."; return 0
     fi
@@ -1387,7 +1470,7 @@ show_menu() {
     local hop_next="on"; [ "${HY2_HOP:-off}" = "on" ] && hop_next="off"
     say " 12) turn Hy2 port hopping ${hop_next}"
     say " 13) regenerate Hy2 hop range (fresh random 8192)"
-    say " 14) switch VLESS port (current: TCP ${PORT:-443}$([ "${MODE:-}" = "both" ] && printf ' external + TCP %s self' "${SELF_PORT:-8443}"))"
+    say " 14) switch VLESS port, incl. random (current: TCP ${PORT:-443}$([ "${MODE:-}" = "both" ] && printf ' external + TCP %s self' "${SELF_PORT:-8443}"))"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -1478,10 +1561,13 @@ esac
 
 need_root
 case "$XRAY_DEST_MODE" in external|self|both) ;; *) die "XRAY_DEST_MODE must be external, self or both";; esac
-# ---- VLESS port resolution (v1.9.4): explicit env wins; otherwise the
-# port recorded in state (re-runs keep it — no silent fall back to
-# 443); otherwise a fresh install: interactive terminals are asked
-# 443-or-custom, non-interactive runs keep the old default 443.
+# ---- VLESS port resolution (v1.9.4, random added v1.9.5): explicit
+# env wins; otherwise the port recorded in state (re-runs keep it —
+# no silent fall back to 443, and a previously drawn random port is
+# kept, never redrawn); otherwise a fresh install: interactive
+# terminals are asked 443 / custom / random, non-interactive runs
+# keep the old default 443. XRAY_PORT=random draws a fresh free high
+# port on this run; only the drawn number is recorded in state.
 OLD_PORT=""; OLD_SELF_PORT=""
 if [ -f "$STATE" ]; then
   OLD_PORT="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${PORT:-}" )"
@@ -1495,6 +1581,7 @@ elif [ -t 0 ] && [ -t 1 ]; then
   say "VLESS listen port:"
   say "  1) 443 (default, looks like ordinary HTTPS)"
   say "  2) custom port"
+  say "  3) random high port (${RANDOM_PORT_LO}-${RANDOM_PORT_HI}, verified free; more conspicuous than 443)"
   printf 'choice [1]: '
   read -r _port_choice || _port_choice=""
   case "${_port_choice:-1}" in
@@ -1502,12 +1589,20 @@ elif [ -t 0 ] && [ -t 1 ]; then
     2) printf 'custom TCP port (1-65535): '
        read -r XRAY_PORT || XRAY_PORT=""
        valid_port "$XRAY_PORT" || die "invalid port: ${XRAY_PORT:-<empty>} (integer 1-65535) — nothing installed" ;;
+    3) XRAY_PORT="random" ;;
     *) die "invalid choice: $_port_choice — nothing installed" ;;
   esac
 else
   XRAY_PORT=443
 fi
-valid_port "$XRAY_PORT" || die "invalid XRAY_PORT: $XRAY_PORT (integer 1-65535)"
+if is_random_spec "$XRAY_PORT"; then
+  _self_excl=""
+  valid_port "${XRAY_SELF_PORT_ENV:-}" && _self_excl="$XRAY_SELF_PORT_ENV"
+  XRAY_PORT="$(pick_random_port "$OLD_PORT" "$OLD_SELF_PORT" "$_self_excl")" \
+    || die "could not find a free random VLESS port after 100 tries — nothing was changed"
+  say_random_port "VLESS port" "$XRAY_PORT"
+fi
+valid_port "$XRAY_PORT" || die "invalid XRAY_PORT: $XRAY_PORT (integer 1-65535, or 'random')"
 check_vless_port_reserved "$XRAY_PORT" "VLESS"
 if [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$XRAY_PORT" ]; then
   say "VLESS port switch: TCP ${OLD_PORT} -> ${XRAY_PORT} (credentials kept; clients must update their port; allow TCP ${XRAY_PORT} in the cloud panel/firewall)."
@@ -1528,7 +1623,12 @@ if [ "$XRAY_DEST_MODE" = "both" ]; then
   else
     XRAY_SELF_PORT=8443
   fi
-  valid_port "$XRAY_SELF_PORT" || die "invalid XRAY_SELF_PORT: $XRAY_SELF_PORT (integer 1-65535)"
+  if is_random_spec "$XRAY_SELF_PORT"; then
+    XRAY_SELF_PORT="$(pick_random_port "$XRAY_PORT" "$OLD_SELF_PORT" "$OLD_PORT")" \
+      || die "could not find a free random self VLESS port after 100 tries — nothing was changed"
+    say_random_port "self VLESS port" "$XRAY_SELF_PORT"
+  fi
+  valid_port "$XRAY_SELF_PORT" || die "invalid XRAY_SELF_PORT: $XRAY_SELF_PORT (integer 1-65535, or 'random')"
   check_vless_port_reserved "$XRAY_SELF_PORT" "self VLESS"
   if [ "$XRAY_SELF_PORT" = "$XRAY_PORT" ]; then
     if [ -n "$XRAY_SELF_PORT_ENV" ]; then
@@ -1670,10 +1770,10 @@ check_port_free() { # port [recorded-old-port] — refuse to stomp on
     return 0
   fi
   case "$owner" in
-    sshd) die "TCP port $1 is occupied by sshd (SSH) — move sshd to another port first (keep a working SSH port!), or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
+    sshd) die "TCP port $1 is occupied by sshd (SSH) — move sshd to another port first (keep a working SSH port!), or pick another VLESS port (XRAY_PORT=<port>, XRAY_PORT=random / xr menu item 14). Nothing was changed." ;;
     xray) die "TCP port $1 is already listened on by another xray process (not this install's recorded port) — free it first or pick another VLESS port. Nothing was changed." ;;
-    "")   die "TCP port $1 is already in use by something else — free it first or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
-    *)    die "TCP port $1 is already in use by '${owner}' — free it first or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
+    "")   die "TCP port $1 is already in use by something else — free it first or pick another VLESS port (XRAY_PORT=<port>, XRAY_PORT=random / xr menu item 14). Nothing was changed." ;;
+    *)    die "TCP port $1 is already in use by '${owner}' — free it first or pick another VLESS port (XRAY_PORT=<port>, XRAY_PORT=random / xr menu item 14). Nothing was changed." ;;
   esac
 }
 check_udp_port_free() {
