@@ -80,6 +80,23 @@
 #     also kept in state (NET_TUNE_BUF) — lower it on small-memory
 #     boxes; the caps are ceilings, not allocations, so 32 MiB suits
 #     anything from 200 Mbps up (BDP at 150 ms RTT is ~19 MB).
+#   - VLESS listen port choice (v1.9.4): XRAY_PORT picks the main
+#     inbound's TCP port (default 443); a fresh interactive install asks
+#     443-or-custom, non-interactive runs keep 443. The chosen port is
+#     kept in state (PORT) and re-runs without XRAY_PORT keep it — they
+#     no longer fall back to 443. Re-running with XRAY_PORT=<new> (or
+#     xr menu item 14) switches the port in place: credentials are
+#     KEPT (only the port changes), config + share links + subscription
+#     files are regenerated, and clients must be updated to the new
+#     port (in self mode the subscription URL's port changes too).
+#     In both mode XRAY_PORT is the external inbound and
+#     XRAY_SELF_PORT the self inbound; if the self port would collide
+#     with the chosen main port and was not set explicitly, it is
+#     auto-shifted to the next free candidate from 8443 upward.
+#     The fallback site stays on 127.0.0.1:10443 — picking 10443 (or
+#     80, needed by acme.sh renewals) for VLESS in self/both mode is
+#     refused. Hy2 is UDP: the same number as a TCP VLESS port is NOT
+#     a conflict.
 #   - Hy2 port hopping (v1.9, XRAY_HY2_HOP=on): the core's hysteria
 #     inbound listens on ONE UDP port; hopping is done at the OS level —
 #     iptables REDIRECT maps the whole hop range (a per-install
@@ -109,9 +126,15 @@
 #                      this script; once a core is installed, its version is
 #                      recorded in state and re-runs keep it — no silent
 #                      downgrade after a manual core upgrade)
-#   XRAY_PORT          listen port                (default 443; in both mode
-#                      this is the external inbound's port)
-#   XRAY_SELF_PORT     self inbound port in both mode (default 8443)
+#   XRAY_PORT          VLESS listen port          (default: whatever state
+#                      recorded, else 443; fresh interactive installs ask
+#                      443-or-custom. In both mode this is the external
+#                      inbound's port. Re-running with a different value
+#                      switches the port, credentials kept — xr menu
+#                      item 14 does the same interactively)
+#   XRAY_SELF_PORT     self inbound port in both mode (default: whatever
+#                      state recorded, else 8443, auto-shifted if it would
+#                      collide with XRAY_PORT)
 #   XRAY_DEST_MODE     external | self | both     (default external)
 #   XRAY_DEST_HOST     external dest host         (default files.pythonhosted.org)
 #   XRAY_DOMAIN        your domain (self mode, required there)
@@ -162,6 +185,9 @@ set -u
 
 XRAY_VERSION="${XRAY_VERSION:-}"
 PIN_VERSION="26.10.31"
+SCRIPT_VERSION="1.9.4"
+XRAY_PORT_ENV="${XRAY_PORT:-}"
+XRAY_SELF_PORT_ENV="${XRAY_SELF_PORT:-}"
 XRAY_PORT="${XRAY_PORT:-443}"
 XRAY_SELF_PORT="${XRAY_SELF_PORT:-8443}"
 XRAY_DEST_MODE="${XRAY_DEST_MODE:-external}"
@@ -212,6 +238,26 @@ need_root() {
 }
 
 valid_port() { case "$1" in ''|*[!0-9]*) return 1;; *) [ "$1" -ge 1 ] && [ "$1" -le 65535 ];; esac; }
+
+# Who (if anyone) is listening on TCP port $1? Prints the process name
+# from ss -tlnp when available; empty when free or unknown.
+tcp_port_owner() {
+  command -v ss >/dev/null 2>&1 || return 0
+  ss -tlnp 2>/dev/null | grep -E "[:.]$1[[:space:]]" | head -n 1 \
+    | sed -n 's/.*users:(("\([^"]*\)".*/\1/p'
+}
+tcp_port_listening() {
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -tln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"
+}
+# Refuse a VLESS port that collides with our own plumbing.
+# $1=port $2=label. Uses XRAY_DEST_MODE.
+check_vless_port_reserved() {
+  if [ "$XRAY_DEST_MODE" != "external" ]; then
+    [ "$1" != "$FALLBACK_PORT" ] || die "$2 port $1 collides with the local fallback site (127.0.0.1:${FALLBACK_PORT}) — pick another port"
+    [ "$1" != "80" ] || die "$2 port 80 must stay free for acme.sh certificate renewals (HTTP-01) in self/both mode — pick another port"
+  fi
+}
 
 # ---------------------------------------------------------------- state ----
 load_state() { [ -f "$STATE" ] && . "$STATE" || true; }
@@ -1239,6 +1285,76 @@ menu_status() {
   fi
 }
 
+menu_switch_port() {
+  # Switch a VLESS inbound's TCP port in place (v1.9.4): validate and
+  # occupancy-check here so a bad choice returns to the menu untouched,
+  # then re-run the installer with the new port — credentials, Hy2 and
+  # every other setting are carried over from state, and the share
+  # links + subscription files are regenerated with the new port.
+  local which="main" cur="${PORT:-443}" label="VLESS" newp owner yn
+  if [ "${MODE:-}" = "both" ]; then
+    say "both mode has two VLESS inbounds:"
+    say "  1) external (current TCP ${PORT:-443})"
+    say "  2) self     (current TCP ${SELF_PORT:-8443})"
+    printf 'which inbound to move? [1/2, empty=cancel]: '
+    read -r which || return 0
+    case "$which" in
+      1) which="main"; cur="${PORT:-443}"; label="external VLESS" ;;
+      2) which="self"; cur="${SELF_PORT:-8443}"; label="self VLESS" ;;
+      "") say "cancelled."; return 0 ;;
+      *) say "invalid choice"; return 0 ;;
+    esac
+  fi
+  printf 'new TCP port for the %s inbound (current %s, empty=cancel): ' "$label" "$cur"
+  read -r newp || return 0
+  [ -n "$newp" ] || { say "cancelled."; return 0; }
+  if ! valid_port "$newp"; then
+    say "invalid port: $newp (integer 1-65535) — nothing changed."; return 0
+  fi
+  if [ "$newp" = "$cur" ]; then
+    say "already on TCP $newp — nothing to do."; return 0
+  fi
+  # collisions with our own plumbing / the other inbound
+  if [ "${MODE:-}" != "external" ] && [ "$newp" = "$FALLBACK_PORT" ]; then
+    say "TCP $newp is the local fallback site (127.0.0.1:${FALLBACK_PORT}) — pick another port. Nothing changed."; return 0
+  fi
+  if [ "${MODE:-}" != "external" ] && [ "$newp" = "80" ]; then
+    say "TCP 80 must stay free for acme.sh renewals — pick another port. Nothing changed."; return 0
+  fi
+  if [ "${MODE:-}" = "both" ]; then
+    local otherp="${SELF_PORT:-8443}"; [ "$which" = "self" ] && otherp="${PORT:-443}"
+    if [ "$newp" = "$otherp" ]; then
+      say "TCP $newp is the other VLESS inbound's port — pick another port. Nothing changed."; return 0
+    fi
+  fi
+  # occupancy: another process on the target port blocks the switch
+  if [ -z "$PREFIX" ] && tcp_port_listening "$newp"; then
+    owner="$(tcp_port_owner "$newp")"
+    case "$owner" in
+      xray) say "TCP $newp is already listened on by an xray process that is not this inbound — free it first. Nothing changed." ;;
+      sshd) say "TCP $newp is occupied by sshd (SSH) — move sshd to another port first (keep a working SSH port!), or pick another VLESS port. Nothing changed." ;;
+      "")   say "TCP $newp is already in use by something else — free it first or pick another port. Nothing changed." ;;
+      *)    say "TCP $newp is already in use by '${owner}' — free it first or pick another port. Nothing changed." ;;
+    esac
+    return 0
+  fi
+  say "Switch ${label}: TCP ${cur} -> ${newp}. Credentials (UUID/keys) stay the same;"
+  say "clients must change their port to ${newp} (re-import the new link, or refresh"
+  say "the subscription). Remember to allow TCP ${newp} in the cloud panel/firewall."
+  if [ "${MODE:-}" = "self" ] || { [ "${MODE:-}" = "both" ] && [ "$which" = "self" ]; }; then
+    say "NOTE: the subscription URL is served on this inbound, so its port changes too — update the subscription URL in clients."
+  fi
+  printf 'proceed? [y/N] '; read -r yn || yn=""
+  case "$yn" in y|Y) ;; *) say "cancelled."; return 0 ;; esac
+  if [ "$which" = "self" ]; then
+    say "Re-running with XRAY_SELF_PORT=${newp}..."
+    menu_rerun "XRAY_SELF_PORT=${newp}"
+  else
+    say "Re-running with XRAY_PORT=${newp}..."
+    menu_rerun "XRAY_PORT=${newp}"
+  fi
+}
+
 show_menu() {
   need_root
   load_state
@@ -1246,7 +1362,7 @@ show_menu() {
   local choice other
   while true; do
     say ""
-    say "===== xray-reality menu ====="
+    say "===== xray-reality menu (script v${SCRIPT_VERSION}) ====="
     local hy2_disp="off"; [ "${HY2:-off}" = "on" ] && hy2_disp="on (udp ${HY2_PORT:-8443})"
     local hop_disp="off"; [ "${HY2_HOP:-off}" = "on" ] && hop_disp="on (udp ${HY2_HOP_PORTS:-} -> ${HY2_PORT:-8443})"
     local sub_disp="off"; [ -n "${SUB_TOKEN:-}" ] && sub_disp="on"
@@ -1271,6 +1387,7 @@ show_menu() {
     local hop_next="on"; [ "${HY2_HOP:-off}" = "on" ] && hop_next="off"
     say " 12) turn Hy2 port hopping ${hop_next}"
     say " 13) regenerate Hy2 hop range (fresh random 8192)"
+    say " 14) switch VLESS port (current: TCP ${PORT:-443}$([ "${MODE:-}" = "both" ] && printf ' external + TCP %s self' "${SELF_PORT:-8443}"))"
     say "  0) exit"
     printf 'choice: '
     read -r choice || return 0
@@ -1307,6 +1424,7 @@ show_menu() {
          if [ "${HY2_HOP:-off}" != "on" ]; then say "Port hopping is off - turn it on first (item 12)."; continue; fi
          say "Re-running with XRAY_HY2_HOP_PORTS=random (recorded range ${HY2_HOP_PORTS:-none} will be replaced)..."
          menu_rerun "XRAY_HY2_HOP_PORTS=random" ;;
+      14) menu_switch_port ;;
       0) return 0 ;;
       *) say "invalid choice" ;;
     esac
@@ -1359,8 +1477,41 @@ case "${1:-}" in
 esac
 
 need_root
-valid_port "$XRAY_PORT" || die "invalid XRAY_PORT: $XRAY_PORT"
 case "$XRAY_DEST_MODE" in external|self|both) ;; *) die "XRAY_DEST_MODE must be external, self or both";; esac
+# ---- VLESS port resolution (v1.9.4): explicit env wins; otherwise the
+# port recorded in state (re-runs keep it — no silent fall back to
+# 443); otherwise a fresh install: interactive terminals are asked
+# 443-or-custom, non-interactive runs keep the old default 443.
+OLD_PORT=""; OLD_SELF_PORT=""
+if [ -f "$STATE" ]; then
+  OLD_PORT="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${PORT:-}" )"
+  OLD_SELF_PORT="$( . "$STATE" >/dev/null 2>&1; printf '%s' "${SELF_PORT:-}" )"
+fi
+if [ -n "$XRAY_PORT_ENV" ]; then
+  XRAY_PORT="$XRAY_PORT_ENV"
+elif [ -n "$OLD_PORT" ]; then
+  XRAY_PORT="$OLD_PORT"
+elif [ -t 0 ] && [ -t 1 ]; then
+  say "VLESS listen port:"
+  say "  1) 443 (default, looks like ordinary HTTPS)"
+  say "  2) custom port"
+  printf 'choice [1]: '
+  read -r _port_choice || _port_choice=""
+  case "${_port_choice:-1}" in
+    1|"") XRAY_PORT=443 ;;
+    2) printf 'custom TCP port (1-65535): '
+       read -r XRAY_PORT || XRAY_PORT=""
+       valid_port "$XRAY_PORT" || die "invalid port: ${XRAY_PORT:-<empty>} (integer 1-65535) — nothing installed" ;;
+    *) die "invalid choice: $_port_choice — nothing installed" ;;
+  esac
+else
+  XRAY_PORT=443
+fi
+valid_port "$XRAY_PORT" || die "invalid XRAY_PORT: $XRAY_PORT (integer 1-65535)"
+check_vless_port_reserved "$XRAY_PORT" "VLESS"
+if [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$XRAY_PORT" ]; then
+  say "VLESS port switch: TCP ${OLD_PORT} -> ${XRAY_PORT} (credentials kept; clients must update their port; allow TCP ${XRAY_PORT} in the cloud panel/firewall)."
+fi
 # Fallback implementation for self/both: env wins; otherwise whatever the
 # previous run recorded in state; otherwise python.
 FALLBACK_KIND="$XRAY_FALLBACK"
@@ -1370,8 +1521,32 @@ fi
 FALLBACK_KIND="${FALLBACK_KIND:-python}"
 case "$FALLBACK_KIND" in python|nginx) ;; *) die "XRAY_FALLBACK must be 'python' or 'nginx'";; esac
 if [ "$XRAY_DEST_MODE" = "both" ]; then
-  valid_port "$XRAY_SELF_PORT" || die "invalid XRAY_SELF_PORT: $XRAY_SELF_PORT"
-  [ "$XRAY_SELF_PORT" != "$XRAY_PORT" ] || die "both mode needs XRAY_PORT != XRAY_SELF_PORT"
+  if [ -n "$XRAY_SELF_PORT_ENV" ]; then
+    XRAY_SELF_PORT="$XRAY_SELF_PORT_ENV"
+  elif [ -n "$OLD_SELF_PORT" ]; then
+    XRAY_SELF_PORT="$OLD_SELF_PORT"
+  else
+    XRAY_SELF_PORT=8443
+  fi
+  valid_port "$XRAY_SELF_PORT" || die "invalid XRAY_SELF_PORT: $XRAY_SELF_PORT (integer 1-65535)"
+  check_vless_port_reserved "$XRAY_SELF_PORT" "self VLESS"
+  if [ "$XRAY_SELF_PORT" = "$XRAY_PORT" ]; then
+    if [ -n "$XRAY_SELF_PORT_ENV" ]; then
+      die "both mode needs XRAY_PORT != XRAY_SELF_PORT (both are $XRAY_PORT)"
+    fi
+    # The chosen main port landed on the self inbound's recorded/
+    # default port: shift the self inbound to the next candidate
+    # (8443 upward, skipping the main port and reserved ports).
+    _cand=8443
+    while [ "$_cand" = "$XRAY_PORT" ] || [ "$_cand" = "$FALLBACK_PORT" ] || [ "$_cand" = "80" ]; do
+      _cand=$((_cand + 1))
+    done
+    say "both mode: main port TCP ${XRAY_PORT} collides with the self inbound — self inbound moved to TCP ${_cand} (set XRAY_SELF_PORT to choose explicitly)."
+    XRAY_SELF_PORT="$_cand"
+  fi
+  if [ -n "$OLD_SELF_PORT" ] && [ "$OLD_SELF_PORT" != "$XRAY_SELF_PORT" ]; then
+    say "self VLESS port switch: TCP ${OLD_SELF_PORT} -> ${XRAY_SELF_PORT} (credentials kept; clients and the subscription URL must update their port)."
+  fi
 fi
 
 # ---- Hysteria2 (optional inbound): env wins, then state, else off.
@@ -1478,14 +1653,28 @@ if [ "$HY2_ON" = "1" ]; then
 fi
 
 # Port occupancy: refuse to stomp on someone else's listener.
-check_port_free() {
-  if [ -z "$PREFIX" ] && command -v ss >/dev/null 2>&1; then
-    if ss -tln 2>/dev/null | grep -qE "[:.]$1[[:space:]]"; then
-      if ! systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
-        die "port $1 is already in use by something else — change the port or free it first"
-      fi
-    fi
+check_port_free() { # port [recorded-old-port] — refuse to stomp on
+  # someone else's listener. Our own running service on its recorded
+  # port is fine (re-run/switch-away); anything else on the target
+  # port — sshd on 443 included — blocks BEFORE anything is changed.
+  [ -n "$PREFIX" ] && return 0
+  command -v ss >/dev/null 2>&1 || return 0
+  tcp_port_listening "$1" || return 0
+  local owner; owner="$(tcp_port_owner "$1")"
+  if [ "$owner" = "xray" ] && [ -n "${2:-}" ] && [ "$1" = "$2" ] \
+     && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+    return 0
   fi
+  if [ -z "$owner" ] && [ -n "${2:-}" ] && [ "$1" = "$2" ] \
+     && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+    return 0
+  fi
+  case "$owner" in
+    sshd) die "TCP port $1 is occupied by sshd (SSH) — move sshd to another port first (keep a working SSH port!), or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
+    xray) die "TCP port $1 is already listened on by another xray process (not this install's recorded port) — free it first or pick another VLESS port. Nothing was changed." ;;
+    "")   die "TCP port $1 is already in use by something else — free it first or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
+    *)    die "TCP port $1 is already in use by '${owner}' — free it first or pick another VLESS port (XRAY_PORT=<port> / xr menu item 14). Nothing was changed." ;;
+  esac
 }
 check_udp_port_free() {
   if [ -z "$PREFIX" ] && command -v ss >/dev/null 2>&1; then
@@ -1496,8 +1685,8 @@ check_udp_port_free() {
     fi
   fi
 }
-check_port_free "$XRAY_PORT"
-[ "$XRAY_DEST_MODE" = "both" ] && check_port_free "$XRAY_SELF_PORT"
+check_port_free "$XRAY_PORT" "$OLD_PORT"
+[ "$XRAY_DEST_MODE" = "both" ] && check_port_free "$XRAY_SELF_PORT" "$OLD_SELF_PORT"
 [ "$HY2_ON" = "1" ] && check_udp_port_free "$XRAY_HY2_PORT"
 
 ensure_deps
@@ -1594,7 +1783,9 @@ case "$XRAY_DEST_MODE" in
 esac
 [ -n "$LINK_HOST" ] || { LINK_HOST="YOUR_SERVER_IP"; warn "could not auto-detect public IPv4 — replace YOUR_SERVER_IP in the client link, or re-run with XRAY_ADDR=<ip>"; }
 
-# ---- credentials: reuse state when ports & mode & snis still match the request
+# ---- credentials: reuse state when mode & snis still match the
+# request. Port changes alone KEEP the credentials (v1.9.4) — switching
+# 443 -> another port must not invalidate every imported client.
 load_state
 # load_state just sourced state.env: an explicit XRAY_NET_TUNE env must
 # win over the recorded NET_TUNE (the resolution above already applied
@@ -1609,8 +1800,8 @@ case "${XRAY_HY2_HOP}" in on|1|yes) HY2_HOP="on";; off|0|no) HY2_HOP="off";; esa
 HY2_HOP_ON=0
 [ "$HY2_ON" = "1" ] && [ "${HY2_HOP:-off}" = "on" ] && HY2_HOP_ON=1
 if [ -n "${UUID:-}" ] && [ -n "${PRIVATE_KEY:-}" ] \
-   && [ "${PORT:-}" = "$XRAY_PORT" ] && [ "${MODE:-}" = "$XRAY_DEST_MODE" ] && [ "${SNI:-}" = "$SNI" ] \
-   && [ "${SELF_PORT:-}" = "$SELF_PORT_SAVED" ] && [ "${SELF_SNI:-}" = "$SELF_SNI_SAVED" ]; then
+   && [ "${MODE:-}" = "$XRAY_DEST_MODE" ] && [ "${SNI:-}" = "$SNI" ] \
+   && [ "${SELF_SNI:-}" = "$SELF_SNI_SAVED" ]; then
   say "Reusing existing credentials from state (UUID / keys / shortId unchanged)."
 else
   [ -n "${UUID:-}" ] && say "Parameters changed — generating fresh credentials."

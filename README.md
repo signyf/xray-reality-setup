@@ -2,7 +2,8 @@
 
 只装一个东西：Xray 核心的 VLESS+TCP+REALITY+Vision 入站。独立 systemd 服务 `xray-reality`、独立目录 `/usr/local/etc/xray-reality`，不修改机器上已有的 sing-box / 其他 Xray 安装和它们的配置。
 
-> 版本：v1.9.3（修复 acme.sh 新版拒绝 ec-256 导致 self 模式证书签发失败：签发改用 ec-384，2026-12-15 NTT 新机实测触发）
+> 版本：v1.9.4（VLESS 端口可二选一：新装交互可选 443/自定义、非交互默认 443，`XRAY_PORT=<端口>` 指定；已装的用 `xr` 菜单第 14 项或 `XRAY_PORT=<新端口>` 重跑切换，凭据不变、链接与订阅自动刷新，客户端需同步改端口。端口记入 state，重跑不带参数保持不变——修掉旧版重跑默认回 443 且换端口会重生凭据的坑。both 模式主入站用 `XRAY_PORT`、self 入站用 `XRAY_SELF_PORT`，撞号时未显式指定的 self 口自动避让；self/both 选 10443/80 会被拒绝；Hy2 是 UDP，与 VLESS TCP 同号不冲突）
+> v1.9.3（修复 acme.sh 新版拒绝 ec-256 导致 self 模式证书签发失败：签发改用 ec-384，2026-12-15 NTT 新机实测触发）
 > v1.9.2（新增换段设置：`xr` 菜单第 13 项「重新生成随机跳跃段」，或 `XRAY_HY2_HOP_PORTS=random` 重跑——给已记录旧段的机器换一段新的随机 8192 口段并存入 state；换段后需同步改云面板放行段与重新导入链接，订阅自动刷新）
 > v1.9.1：端口跳跃默认范围改为每台随机：首次开启且未指定 `XRAY_HY2_HOP_PORTS` 时，随机生成一段 8192 口（10000–32766）并存入 state，之后重跑/开关都不变；已记录范围的机器不受影响。
 > v1.9.0：新增 Hy2 端口跳跃 `XRAY_HY2_HOP=on`：iptables REDIRECT 把整段 UDP 端口映射到 Hy2 监听口，`xr` 菜单第 12 项可开关，详见下文 Hysteria2 专节。
@@ -53,8 +54,8 @@ sudo XRAY_DEST_MODE=both XRAY_DOMAIN=node.example.com bash xray-setup.sh
 ### 方式二：用离线 zip 包
 
 ```bash
-unzip Xray_Setup_v1.7.0.zip
-cd Xray_Setup_v1.7.0
+unzip Xray_Setup_v1.9.4.zip
+cd Xray_Setup_v1.9.4
 sudo bash xray-setup.sh
 ```
 
@@ -88,6 +89,15 @@ sudo bash xray-setup.sh --print-link # 重新打印客户端分享链接
    ```bash
    sudo XRAY_DEST_MODE=both XRAY_DOMAIN=node.example.com bash xray-setup.sh
    ```
+
+## VLESS 端口选择与切换（v1.9.4 起）
+
+- **新装**：交互终端里直接跑会问「1) 443（默认） 2) 自定义端口」；非交互（管道/脚本调用）默认 443，保持旧行为。也可以直接指定：`sudo XRAY_PORT=2053 bash xray-setup.sh`。
+- **已装切换**：`xr` 菜单第 14 项「switch VLESS port」，或 `sudo XRAY_PORT=2053 bash xray-setup.sh` 重跑。凭据（UUID/密钥/shortId）不变，只换端口；分享链接与订阅文件自动按新端口刷新，**客户端必须同步改端口**（重新导入链接或刷新订阅），云面板/安全组记得放行新 TCP 端口。self 模式下订阅 URL 本身也走这个端口，换端口后订阅 URL 的端口一起变，要更新客户端里的订阅地址。
+- **记入 state**：端口存 `state.env` 的 `PORT`（both 另有 `SELF_PORT`），重跑不带参数保持当前端口，不会回 443。
+- **both 模式**：主入站（external）用 `XRAY_PORT`，self 入站用 `XRAY_SELF_PORT`（默认 8443）；菜单第 14 项会先问改哪一个。若主端口选到 self 入站的端口、且 `XRAY_SELF_PORT` 未显式指定，self 入站自动避让到 8443 起的下一个可用候选并打印说明；两个都显式指定成同号则直接报错。
+- **占用与保留口**：目标端口被其他进程占（比如 443 被 sshd 占）会明确报出占用者并拒绝切换、不改现状——先把 sshd 挪走（注意保留一个能用的 SSH 端口）或换个 VLESS 端口。self/both 模式下选 10443（本机回落站）或 80（acme.sh 续期要用）会被拒绝。Hy2 是 UDP，与 VLESS 的 TCP 同号不冲突（例如 VLESS TCP 443 + Hy2 UDP 443 可共存）。
+- 端口校验：1–65535 整数，非法输入报错退出、不动现有安装。
 
 ## Hysteria2 入站（可选，v1.6 起）
 
@@ -156,8 +166,8 @@ sudo XRAY_SUB=on bash xray-setup.sh # 安装/重跑时顺带开启
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `XRAY_PORT` | `443` | 监听端口（被其他程序占用会拒绝覆盖，要求先处理）；both 模式下是 external 入站的端口 |
-| `XRAY_SELF_PORT` | `8443` | both 模式下 self 入站的端口 |
+| `XRAY_PORT` | state 记录/443 | VLESS TCP 监听端口：新装交互可选 443/自定义，非交互默认 443；重跑带新值即切换端口（凭据不变），不带则保持 state 记录；被其他程序占用会报出占用者并拒绝；both 模式下是 external 入站的端口，也可用 xr 菜单第 14 项切换 |
+| `XRAY_SELF_PORT` | state 记录/8443 | both 模式下 self 入站的 TCP 端口；与 `XRAY_PORT` 撞号且未显式指定时自动避让，显式同号报错 |
 | `XRAY_MIN_CLIENT_VER` | `26.0.0` | 严格；`1.0.0` = 放行 sing-box 系客户端（Karing）；`""`（空）= 不写字段 = 完全不检查 |
 | `XRAY_ADDR` | 自动识别 | 客户端链接里的地址（默认自动识别公网 IPv4；self 模式默认用域名） |
 | `XRAY_VERSION` | 脚本钉的版本 | 核心版本：填版本号，或 `latest` 查 GitHub 最新版；装过的版本记入 state，重跑保持不降级 |
@@ -214,3 +224,4 @@ sudo bash xray-setup.sh --uninstall   # 卸载（只删本包的服务/配置/�
 - v1.7 复验（订阅托管）：用脚本函数段 + 伪造 state（self 模式、Hy2 开、域名证书）拼测试台驱动真实 `xr` 菜单第 10 项，全生命周期通过：生成（token 落 state、文件 644/目录 755）→ 重置（旧 token 目录删除、新 URL 生效）→ 关闭（目录删除、state 清空）→ 再生成。产物核对：v2ray.txt 解码得 VLESS/Hy2/AnyTLS 三条链接（AnyTLS 密码与端口正确读自伪造的 sing-box 配置）；clash.yaml 过官方 Mihomo v1.19.34 `mihomo -t` 自检；`--sub-url` 输出与 state 中 token 一致。（回落站对外可达性此前已在 US1 实机验证，本版未重复实机验证。）
 - v1.8 复验（网络调优）：bash -n 通过；沙箱 dry-run（XRAY_ROOT_PREFIX + 官方 26.10.31 二进制）五段状态机全过：全新安装默认开（调优文件落盘、state `NET_TUNE=on`）→ `XRAY_NET_TUNE=off`（文件删除、state=off）→ 不带参数重跑保持 off → `=on` 恢复 → 不带参数重跑保持 on；全程凭据复用不变。`xr` 菜单渲染含 `tune:` 状态与第 11 项开关；`--uninstall` 在 dry-run 前缀下连调优文件一并清掉。联调中发现并修复一个真 bug：凭据段的 `load_state` 会把已解析的 `NET_TUNE` 覆盖回 state 旧值、导致 off 写不进 state——已在 load_state 后按显式 env 重新收口。注意：实机 `sysctl -p` 生效与 `tc qdisc replace` 这一步沙箱 dry-run 按设计跳过（前缀模式不碰宿主机内核），首次实机运行留意脚本打印的 `Network tuning on: congestion=bbr, rmem_max=33554432, wmem_max=33554432` 一行。
 - v1.8.1 复验（缓冲可调）：dry-run 五段全过：默认（文件 33554432、state `NET_TUNE_BUF=32`）→ `XRAY_NET_TUNE_BUF=16`（文件 16777216、state=16）→ 不带参数重跑保持 16 → 改 64（文件 67108864、state=64）→ 非法值 `abc` 与越界值 `2` 均在写任何文件前报错退出。凭据全程复用不变。
+- v1.9.4 复验（端口选择/切换）：bash -n 通过；dry-run（XRAY_ROOT_PREFIX + 官方二进制）全过：新装 `XRAY_PORT=2053`（config/state/链接均为 2053）→ 不带参数重跑保持 2053 → `XRAY_PORT=443` 切换且 UUID 不变 → 非法值 0/65536/abc/-1 报错且 state 不动；both 模式主口选 8443 时 self 自动避让 8444、订阅 URL 与 clash.yaml/v2ray.txt 端口跟随，显式同号报错；self 选 10443 报错；self 443→2053 切换后订阅 URL 与节点端口同步变 2053，Hy2 UDP 443 与 VLESS TCP 443 共存正常；`xr` 菜单第 14 项实测切换 443→2053、非法输入回菜单不动现状；交互新装（pty）选自定义 2083 生效；占用检测用伪造 ss 单测：sshd 占 443 明确报错、本服务记录口放行、他人 xray 占口拒绝。生成配置过真二进制 `xray run -test`。
